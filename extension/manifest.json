@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "Boss 浏览助手",
-  "version": "0.7.2",
-  "description": "后台连接指定 Boss 标签页，自动回传读取结果和接收有限浏览指令。不连接调试器。",
+  "name": "Boss 找工作",
+  "version": "0.7.10",
+  "description": "逐岗阅读JD，定制首次问询，显示实际联系结果。简洁和高级模式共用后台。",
   "permissions": [
     "activeTab",
     "scripting",
@@ -16,7 +16,7 @@
     "https://zhipin.com/*"
   ],
   "action": {
-    "default_title": "Boss 职位读取"
+    "default_title": "Boss 找工作"
   },
   "side_panel": {
     "default_path": "popup.html"

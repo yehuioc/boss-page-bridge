@@ -11,6 +11,8 @@ import threading
 import time
 from pathlib import Path
 from urllib.parse import urlsplit, parse_qs, urlencode
+from errors import BridgeError, error_code
+from storage import write_json
 
 DEFAULT_PROFILE = {'keywords': [], 'city': '全国', 'remote': False,
                    'part_time': False, 'education': '学历不限', 'experience_years': 0,
@@ -149,7 +151,9 @@ def catalog(page):
 
 
 class Cancelled(Exception):
-    pass
+    def __init__(self, message, code='USER_STOPPED'):
+        super().__init__(message)
+        self.code = code
 
 
 class SearchManager:
@@ -191,11 +195,7 @@ class SearchManager:
         return json.loads(path.read_text('utf-8')) if path.exists() else None
 
     def _write(self, name, value):
-        path = self.directory / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        temp = path.with_suffix('.tmp')
-        temp.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding='utf-8')
-        temp.replace(path)
+        write_json(self.directory/name,value)
 
     def _save(self):
         with self.lock:
@@ -224,7 +224,7 @@ class SearchManager:
         with self.lock:
             return copy.deepcopy(self.current)
 
-    def start(self, raw):
+    def start(self, raw, on_complete=None, on_candidate=None, on_finish=None):
         p = profile_value(raw)
         with self.lock:
             if self.thread and self.thread.is_alive():
@@ -240,16 +240,24 @@ class SearchManager:
                     release()
                 raise
             self.cancel.clear()
+            self.streaming = bool(on_candidate)
             self.current = {'id': secrets.token_hex(12), 'profile': p, 'session': session, 'status': 'running',
-                            'started_at': time.time(), 'message': '正在读取筛选条件', 'candidates': {}, 'errors': [], 'discovery': []}
-            self._save()
-            self.thread = threading.Thread(target=self._run, daemon=True)
-            self.thread.start()
+                            'started_at': time.time(), 'message': '正在读取筛选条件', 'error_code': None, 'candidates': {}, 'errors': [], 'discovery': []}
+            try:
+                self._save()
+                self.thread = threading.Thread(target=self._run, args=(on_complete, on_candidate, on_finish), daemon=True)
+                self.thread.start()
+            except Exception as error:
+                if acquire:
+                    self.transport.release()
+                self.current.update(status='paused',error_code=error_code(error,'SEARCH_START_FAILED'),message='任务未启动：初始化失败，浏览占用已释放')
+                raise
             return self.view()
 
-    def stop(self):
+    def stop(self, keep_connection=False):
         self.cancel.set()
-        self.transport.stop()
+        if not keep_connection:
+            self.transport.stop()
         with self.lock:
             if self.thread and self.thread.is_alive():
                 self.current.update(status='stopping', message='已撤销浏览接管，正在保存已读候选')
@@ -259,10 +267,10 @@ class SearchManager:
     def _check(self):
         if self.cancel.is_set():
             raise Cancelled('用户停止；未重发未完成操作')
-        if time.time() - self.current['started_at'] > 900:
-            raise Cancelled('本轮达到15分钟上限，保留已读结果')
+        if time.time() - self.current['started_at'] > (7200 if getattr(self, 'streaming', False) else 900):
+            raise Cancelled('本轮达到运行时限，已完成结果保留')
         if self.transport.session() != self.current['session']:
-            raise Cancelled('浏览页已停止或重新连接，本轮不跨会话续跑')
+            raise Cancelled('浏览页已停止或重新连接，本轮不跨会话续跑', 'BROWSER_SESSION_CHANGED')
 
     def _command(self, action, args=None):
         self._check()
@@ -290,7 +298,7 @@ class SearchManager:
             raise ValueError('城市标签没有切换，未认定筛选成功')
         return page
 
-    def _run(self):
+    def _run(self, on_complete=None, on_candidate=None, on_finish=None):
         try:
             p = self.current['profile']
             page = self._command('navigate', {'url': 'https://www.zhipin.com/web/geek/jobs'})
@@ -308,8 +316,13 @@ class SearchManager:
             if 'city' not in city_params:
                 raise ValueError('城市已显示，但未观察到可保留的城市网址，未猜测全国编号')
             values['city'] = city_params['city'][0]
+            if on_candidate:
+                self._stream(p, values, available, on_candidate)
+                self.current.update(status='done', message='本轮搜索结束')
+                return
             queue = {}
-            quota = math.ceil(p['limit'] / len(p['keywords']))
+            scan_limit = p['limit']
+            quota = math.ceil(scan_limit / len(p['keywords']))
             for keyword in p['keywords']:
                 self._progress('搜索：' + keyword)
                 url = 'https://www.zhipin.com/web/geek/jobs?' + urlencode({'query': keyword, **values})
@@ -324,7 +337,8 @@ class SearchManager:
                 found = set()
                 stalled = 0
                 rounds = 0
-                while rounds <= 4:
+                max_rounds = 4
+                while rounds <= max_rounds:
                     before = len(found)
                     for link in page.get('jobs', []):
                         if not re.fullmatch(r'https://www\.zhipin\.com/job_detail/[^/]+\.html', link['url']):
@@ -339,7 +353,7 @@ class SearchManager:
                     stalled = stalled + 1 if len(found) == before else 0
                     if stalled >= 2:
                         break
-                    if rounds >= 4:
+                    if rounds >= max_rounds:
                         break
                     page = self._command('scroll', {'y': 1200, 'target': 'list'})
                     rounds += 1
@@ -350,11 +364,11 @@ class SearchManager:
             selected = []
             pools = [[r for r in queue.values() if any(s['keyword'] == k for s in r['sources'])] for k in p['keywords']]
             seen = set()
-            while len(selected) < p['limit'] and any(pools):
+            while len(selected) < scan_limit and any(pools):
                 for pool in pools:
                     while pool and pool[0]['url'] in seen:
                         pool.pop(0)
-                    if pool and len(selected) < p['limit']:
+                    if pool and len(selected) < scan_limit:
                         record = pool.pop(0)
                         seen.add(record['url'])
                         selected.append(record)
@@ -381,22 +395,88 @@ class SearchManager:
             self._check()
             self.current.update(status='done', message='本轮已完成；结果只覆盖已加载并核对的职位，不代表全站。未发送消息或投递。')
         except Cancelled as error:
-            self.current.update(status='paused', message=str(error))
+            self.current.update(status='paused', message=str(error), error_code=error_code(error,'USER_STOPPED'))
         except Exception as error:
-            self.current.update(status='paused', message='浏览已暂停：' + str(error))
+            self.current.update(status='paused', message='浏览已暂停：' + str(error), error_code=error_code(error,'SEARCH_FAILED'))
         finally:
             self.current['ended_at'] = time.time()
-            self._save()
-            release = getattr(self.transport, 'release', None)
-            if release:
-                release()
-            if self.current['status'] == 'done' and self.current['candidates'] and getattr(self, 'on_complete', None):
-                try:
-                    self.on_complete(self.view())
-                    self.current['model_message'] = '所选本轮岗位已进入模型阅读；模型结果独立显示，不以规则替代'
-                except Exception as error:
-                    self.current['model_message'] = '模型阅读未启动：' + str(error)
+            try:
                 self._save()
+            except BridgeError as error:
+                self.current.update(status='paused',error_code=error.code,message=str(error))
+            finally:
+                release = getattr(self.transport, 'release', None)
+                if release:
+                    release()
+            with self.lock:
+                if self.current['status'] == 'done' and self.current['candidates'] and on_complete and not self.cancel.is_set():
+                    try:
+                        on_complete(self.view())
+                        self.current['model_message'] = '所选本轮岗位已进入模型阅读；模型结果独立显示，不以规则替代'
+                    except Exception as error:
+                        self.current['model_message'] = '模型阅读未启动：' + str(error)
+                        self.current['model_error_code'] = error_code(error,'MODEL_START_FAILED')
+                    self._save()
+            if on_finish:
+                on_finish(self.view())
+
+    def _stream(self, profile, values, available, consume):
+        """Read a job and finish its inquiry before opening the next JD.
+
+        Small link queues make keyword rotation possible. More listing pages
+        are loaded only after those queues are consumed, not in a bulk scan.
+        """
+        pools = [{'keyword':k, 'queue':[], 'seen':set(), 'rounds':0, 'stalled':0, 'done':False}
+                 for k in profile['keywords']]
+        visited = set()
+        while any(not p['done'] or p['queue'] for p in pools) and len(visited)<240:
+            for pool in pools:
+                self._check()
+                if not pool['queue'] and not pool['done']:
+                    keyword=pool['keyword']
+                    url='https://www.zhipin.com/web/geek/jobs?'+urlencode({'query':keyword, **values})
+                    self._progress('搜索：'+keyword)
+                    page=self._command('navigate', {'url':url})
+                    actual=parse_qs(urlsplit(page['navigation_url']).query)
+                    if any(actual.get(k,[''])[0]!=str(v) for k,v in {'query':keyword,**values}.items()):
+                        raise ValueError('搜索或筛选网址未保持，未接入结果')
+                    for group in available:
+                        if group['key'] in values and not any(c['label']==group['label']+'(1)' for c in page['browser']['controls']):
+                            raise ValueError('页面未显示已选择的'+group['label'])
+                    for _ in range(pool['rounds']):
+                        page=self._command('scroll', {'y':1200,'target':'list'})
+                    for link in page.get('jobs',[]):
+                        if re.fullmatch(r'https://www\.zhipin\.com/job_detail/[^/]+\.html',link['url']) and link['url'] not in pool['seen']:
+                            pool['seen'].add(link['url'])
+                            if link['url'] not in visited:
+                                pool['queue'].append({'url':link['url'],'title':link['text'],
+                                  'sources':[{'keyword':keyword,'search_url':url,'captured_at':page['captured_at']}]})
+                    pool['stalled']=0 if pool['queue'] else pool['stalled']+1
+                    pool['rounds']+=1
+                    pool['done']=pool['rounds']>25 or pool['stalled']>=2
+                    self.current['discovery']=[{'keyword':p['keyword'],'observed':len(p['seen']),
+                        'scroll_rounds':p['rounds'],'stopped':p['done']} for p in pools]
+                    self._save()
+                while pool['queue'] and pool['queue'][0]['url'] in visited:
+                    pool['queue'].pop(0)
+                if not pool['queue']:
+                    continue
+                record=pool['queue'].pop(0);visited.add(record['url'])
+                self._progress('读取JD：'+record['title'])
+                page=self._command('open_job',{'url':record['url']})
+                job=page.get('job')
+                if not job or job.get('url')!=record['url'] or job.get('layout')!='detail_page':
+                    self.current['errors'].append({'url':record['url'],'reason':'职位已关闭或详情未能核对'})
+                    self._save();continue
+                candidate={'job':job,'sources':record['sources'],'assessment':assess(job,profile),
+                           'capture':page.get('_capture'),'read_at':time.time(),
+                           'assessment_version':ASSESSMENT_VERSION,'assessed_at':time.time(),
+                           'profile':copy.deepcopy(profile)}
+                with self.lock:
+                    self.current['candidates'][job['url']]=candidate
+                    self._remember(candidate);self._save()
+                if consume(candidate,page):
+                    return
 
     def export(self, kind, run_id=None):
         if run_id is not None:

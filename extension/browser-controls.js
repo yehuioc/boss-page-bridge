@@ -1,17 +1,34 @@
 // Browser interaction surface: search and browsing only. Runs in this extension's isolated world.
 function bossBrowseUrl(raw) {
-  const u = new URL(raw, location.href);
-  if (u.origin !== 'https://www.zhipin.com' || u.username || u.password) return null;
-  if (!(/^\/job_detail\/[^/]+\.html$/.test(u.pathname) || /^\/web\/geek\/(jobs|recommend|chat)$/.test(u.pathname) || /^\/(?:jiangmen\/|c\d+\/)?$/.test(u.pathname) || /^\/gongsi\/(?:job\/)?[^/]+\.html$/.test(u.pathname))) return null;
-  const safe = new URL(u.origin + u.pathname);
+  let u;try {u=new URL(raw,location.href);}catch(_){return null;}
+  if (u.protocol!=='https:' || !['www.zhipin.com','zhipin.com'].includes(u.hostname) || u.username || u.password || (u.port&&u.port!=='443')) return null;
+  if (!(/^\/job_detail\/[^/]+\.html$/.test(u.pathname) || /^\/web\/geek\/(jobs|recommend|chat|notify-set)$/.test(u.pathname) || /^\/(?:jiangmen\/|c\d+\/)?$/.test(u.pathname) || /^\/gongsi\/(?:job\/)?[^/]+\.html$/.test(u.pathname))) return null;
+  const safe = new URL('https://www.zhipin.com' + u.pathname);
   for (const key of ['query', 'city', 'experience', 'degree', 'salary', 'jobType', 'industry', 'scale', 'stage', 'position']) {
     if (u.searchParams.has(key)) safe.searchParams.set(key, u.searchParams.get(key));
   }
   return safe.href;
 }
+function bossCode(error,fallback){return typeof error?.code==='string'&&/^[A-Z][A-Z0-9_]{2,63}$/.test(error.code)?error.code:fallback;}
+function bossFailure(code,message) {code=bossCode({code},'BROWSER_EXECUTION_FAILED');const error=new Error('['+code+'] '+message);error.code=code;return error;}
+function readBossAccount() {
+  // Identity is an observation, not a clickable viewport control. A docked
+  // panel or scrolling can move the rendered header outside the viewport.
+  const names=new Set();
+  for(const a of document.querySelectorAll('.user-nav .nav-figure a[href]')) {
+    const r=a.getBoundingClientRect(),style=getComputedStyle(a);
+    if(!a.isConnected||!r.width||!r.height||style.display==='none'||['hidden','collapse'].includes(style.visibility))continue;
+    try {
+      const u=new URL(a.href,location.href),label=(a.innerText||'').trim().replace(/\s+/g,' ');
+      if(u.protocol==='https:'&&['www.zhipin.com','zhipin.com'].includes(u.hostname)&&!u.username&&!u.password&&!u.port&&u.pathname==='/web/geek/recommend'&&label&&label.length<=100)names.add(label);
+    }catch(_){}
+  }
+  return names.size===1?[...names][0]:null;
+}
 function bossControlKind(element) {
   const tag = element.tagName.toLowerCase();
   const label = (element.innerText || element.getAttribute('aria-label') || element.getAttribute('title') || '').trim().replace(/\s+/g, ' ');
+  if(new URL(location.href).pathname==='/web/geek/notify-set'&&['设置打招呼语','您好[愉快]'].includes(label.replace(/\s/g,''))&&['a','button','li','span','p','div','label'].includes(tag))return {kind:'greeting_button',label,href:null};
   if (element.getAttribute('ka') === 'switch_city_dialog_open') return {kind:'filter',label:'城市：' + label,href:null};
   if (tag === 'li' && element.closest?.('.city-select-dialog .city-list-hot') && /^[\u4e00-\u9fff]{2,8}$/.test(label)) return {kind:'filter_option',label,href:null};
   if (tag === 'input') {
@@ -35,11 +52,11 @@ function bossControlKind(element) {
       element.closest?.('[role="listbox"],[role="menu"],[class*="dropdown"],[class*="filter-options"]')) return {kind: 'filter_option', label, href: null};
   return null;
 }
-function observeBossControls() {
+function observeBossControls(includeFilters = true) {
   const records = [];
   const descriptors = [];
   const seen = new Set();
-  for (const element of document.querySelectorAll('input,button,a,[role="button"],[role="option"],li,span,[class*="filter"],[class*="select"],[ka="switch_city_dialog_open"]')) {
+  for (const element of document.querySelectorAll('input,button,a,[role="button"],[role="option"],li,span,.greeting-container .list-item,[class*="filter"],[class*="select"],[ka="switch_city_dialog_open"]')) {
     const data = bossControlKind(element);
     if (!data || element.disabled || element.getAttribute('aria-disabled') === 'true') continue;
     const r = element.getBoundingClientRect();
@@ -81,7 +98,7 @@ function observeBossControls() {
   for (const [savedKey, state] of history) if (Date.now() - state.observed > 120000) history.delete(savedKey);
   while (history.size > 8) history.delete(history.keys().next().value);
   globalThis.__bossControlState = {key, url: location.href, records, observed: Date.now()};
-  return {key, controls: descriptors, ...(/^0\.[67]\./.test(globalThis.chrome?.runtime?.getManifest?.().version || '') ? {filters:readBossFilters()} : {})};
+  return {key, controls: descriptors, ...(includeFilters ? {filters:readBossFilters()} : {})};
 }
 function readBossFilters() {
   const catalog = [];

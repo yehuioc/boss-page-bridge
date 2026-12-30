@@ -68,58 +68,13 @@ test('manifest limits persistent access to Boss and loopback; no debugger or aut
   assert.doesNotMatch(popup + source, /chrome\.debugger|connectOverCDP|playwright|document\.cookie|localStorage|\.click\(|dispatchEvent|world: 'MAIN'/);
 });
 
-test('panel is only a view and forwards binding, read and immediate stop to the single worker', async () => {
-  const elements = Object.fromEntries(['code','connect','ping','bind','stop','read','focus','connection','status','summary','preview','salary-image'].map(id=>[id,{value:'',removeAttribute(){}}]));
-  const calls = [], listeners = [];
-  const state = {paired:true,binding:{tab_id:12},busy:false,message:'后台连接',snapshot:null};
-  const context = vm.createContext({document:{getElementById:id=>elements[id]},chrome:{runtime:{
-    connect:()=>({onMessage:{addListener:fn=>listeners.push(fn)},onDisconnect:{addListener(){}}}),
-    sendMessage:async request=>{calls.push(request);return {result:state};}
-  }}});
-  vm.runInContext(fs.readFileSync(path.join(extension,'popup.js'),'utf8'),context);
-  await new Promise(resolve=>setImmediate(resolve));
-  await elements.bind.onclick();await elements.read.onclick();await elements.stop.onclick();
-  assert.deepEqual(calls.map(c=>c.action),['state','bind','read','stop']);
-  assert.match(elements.connection.textContent,/关闭侧栏仍可继续/);
-  listeners[0]({...state,busy:true});
-  assert.equal(elements.read.disabled,true);assert.notEqual(elements.stop.disabled,true);
-  listeners[0]({...state,binding:null,snapshot:{title:'保留结果',url:'https://www.zhipin.com/',text:'old'}});
-  assert.match(elements.summary.textContent,/上次读取（接管已停止/);
-  assert.doesNotMatch(fs.readFileSync(path.join(extension,'popup.js'),'utf8'),/fetch\(|executeScript|setInterval|setTimeout|storage\./);
-});
-
-test('side panel submits personal criteria separately from platform filters and safely renders evidence',async()=>{
-  class Element {
-    constructor(tag='DIV'){this.tagName=tag;this.children=[];this.dataset={};this.value='';}
-    append(child){this.children.push(child);}
-    replaceChildren(){this.children=[];}
-    removeAttribute(){}
-    querySelectorAll(tag){return this.children.flatMap(c=>[...(c.tagName.toLowerCase()===tag?[c]:[]),...c.querySelectorAll(tag)]);}
-  }
+test('panel owns no browser execution; simple and advanced share one workflow', () => {
+  const popup=fs.readFileSync(path.join(extension,'popup.js'),'utf8');
   const html=fs.readFileSync(path.join(extension,'popup.html'),'utf8');
-  const elements=Object.fromEntries([...html.matchAll(/id="([^"]+)"/g)].map(m=>[m[1],new Element()]));
-  const profile={keywords:['示例工程师','示例设计师'],city:'全国',remote:true,part_time:true,education:'本科',experience_years:0,limit:12,filters:{}};
-  const candidate={job:{title:'<script>不要执行</script>',url:'https://www.zhipin.com/job_detail/a.html',captured_at:'now'},
-    assessment:{status:'待核对',reasons:['远程未明确'],notes:[],facts:{remote:{state:'unknown',quotes:['岗位未说明']}}}};
-  const state={paired:true,binding:{tab_id:12},busy:false,message:'ready',snapshot:null,
-    search:{filters:[{key:'degree',label:'学历要求',options:[{label:'不限',value:'0'},{label:'本科',value:'203'}]}],
-      run:{id:'run',profile,status:'done',message:'已保存',updated_at:1,candidates:{a:candidate}}}};
-  const calls=[];
-  const context=vm.createContext({document:{getElementById:id=>elements[id],createElement:tag=>new Element(tag)},Blob,
-    URL:{createObjectURL:()=> 'blob:local-export',revokeObjectURL(){}},chrome:{runtime:{
-      connect:()=>({onMessage:{addListener(){}},onDisconnect:{addListener(){}}}),sendMessage:async r=>{
-        calls.push(r);return {result:r.action==='search_export'?{text:'本机报告'}:state};}}}});
-  vm.runInContext(fs.readFileSync(path.join(extension,'popup.js'),'utf8'),context);
-  await new Promise(resolve=>setImmediate(resolve));
-  assert.equal(elements['search-results'].children[0].querySelectorAll('h3')[0].textContent,'<script>不要执行</script>');
-  elements.keywords.value='示例工程师，示例设计师';elements.city.value='全国';elements.education.value='硕士';
-  elements.years.value='3';elements.limit.value='12';elements.remote.checked=true;elements['part-time'].checked=true;
-  await elements['search-form'].onsubmit({preventDefault(){}});
-  const request=calls.find(c=>c.action==='search_start');assert.ok(request);
-  assert.equal(request.args.experience_years,3);assert.equal(request.args.remote,true);
-  assert.equal(Object.keys(request.args.filters).length,0,'a bachelors degree must not implicitly select only bachelors jobs');
-  await elements['export-md'].onclick();assert.equal(elements['export-download'].href,'blob:local-export');
-  assert.equal(elements['export-download'].download,'Boss候选核对.md');
+  assert.doesNotMatch(popup,/fetch\(|executeScript|setInterval|setTimeout|innerHTML/);
+  assert.match(popup,/outreach_start/);assert.match(popup,/perform\('stop'\)/);
+  assert.match(html,/id="advanced-settings" hidden/);
+  assert.doesNotMatch(html,/导出故障|重新读取|模型理解|建议问询|确认本批/);
 });
 
 test('timed-out page reads reject and cannot substitute late results', async () => {
@@ -195,6 +150,32 @@ test('selected identity can be outside viewport; unidentifiable page is not pres
     text: '工程师\n8-10K\n示例市 经验不限 本科\n职位描述\n维护设备', captured_at: 'now'};
   assert.equal(extract(page).title, '工程师');
   assert.equal(extract({...page, selected_detail: null}), null);
+});
+
+test('pay periods remain salary text and recruiter activity does not enter the JD', () => {
+  for (const period of ['周', '小时', '天', '时', '月', '年']) {
+    for (const separator of ['/', '\n/']) {
+      const pay = '500-2100元' + separator + period;
+      const page = {url: 'https://www.zhipin.com/job_detail/example.html',
+        title: '「运营招聘」_合成公司招聘-BOSS直聘', links: [],
+        text: '运营\n' + pay + '\n示例市\n经验不限\n本科\n职位描述\n整理素材\n测试招聘员\n3日内活跃\n合成公司\n·\n招聘者'};
+      const result = extract(page);
+      assert.equal(result.salary, pay);
+      assert.equal(result.location, '示例市');
+      assert.equal(result.description, '整理素材');
+      assert.match(extract({...page, text: page.text.replace('合成公司\n·', '另一公司\n·')}).description,
+        /测试招聘员/, 'company identity is still required before trimming activity');
+    }
+  }
+});
+
+test('observed week and month activity badges stop the JD only with its company',()=>{
+ for(const activity of ['本周活跃','本月活跃','3月内活跃','2小时前活跃']){
+  const page={url:'https://www.zhipin.com/job_detail/example.html',title:'「运营招聘」_合成公司招聘-BOSS直聘',links:[],
+   text:'运营\n20元/时\n示例市\n经验不限\n本科\n职位描述\n整理素材\n测试招聘员\n'+activity+'\n合成公司\n·\n店长'};
+  assert.equal(extract(page).description,'整理素材');
+  assert.match(extract({...page,text:page.text.replace('合成公司\n·','其他公司\n·')}).description,/测试招聘员/);
+ }
 });
 
 test('salary capture crops selected region at device scale and rejects changed tabs or changed page', async () => {

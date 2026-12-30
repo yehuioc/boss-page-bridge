@@ -1,8 +1,9 @@
 // Boss adapter owned by the worker. The scheduling/cancellation pattern is
 // adapted from xiaohongshu-skills/extension/{background,executor}.js.
-const allowedBoss = raw => {try {const u = new URL(raw); return u.protocol === 'https:' && ['www.zhipin.com', 'zhipin.com'].includes(u.hostname);} catch (_) {return false;}};
+const allowedBoss = raw => {try {const u = new URL(raw); return u.protocol === 'https:' && ['www.zhipin.com', 'zhipin.com'].includes(u.hostname)&&!u.username&&!u.password&&!u.port;} catch (_) {return false;}};
 function bossAccount(page) {
-  return page.browser?.controls.find(c => c.kind === 'page_link' && c.href === 'https://www.zhipin.com/web/geek/recommend' && /nav-figure|user-nav/.test(c.context || ''))?.label || null;
+  if(Object.prototype.hasOwnProperty.call(page,'account'))return typeof page.account==='string'&&page.account.trim()?page.account:null;
+  return page.browser?.controls?.find(c => c.kind === 'page_link' && c.href === 'https://www.zhipin.com/web/geek/recommend' && /nav-figure|user-nav/.test(c.context || ''))?.label || null;
 }
 function pageUsable(page) {
   if (page.blocker) return true;
@@ -45,10 +46,14 @@ function createBossExecutor({getBinding, getJob, request, publish, pause, adoptC
     return tab;
   }
   async function observe(tab) {
+    // executeScript serializes the function into a different global. The
+    // installed shell version there is not this module's wire capability.
+    const moduleVersion = chrome.runtime.getManifest().version;
+    const capabilities = {filters: /^0\.[67]\./.test(moduleVersion), interaction: moduleVersion.startsWith('0.7.')};
     await boundedRead(chrome.scripting.executeScript({target: {tabId: tab.id}, world: 'ISOLATED', files: ['browser-controls.js', 'read-page.js', 'extract-job.js', 'conversation.js']}));
     const results = await boundedRead(chrome.scripting.executeScript({target: {tabId: tab.id}, world: 'ISOLATED',
-      func: () => {const page = readBossPage(),job=extractBossJob(page); return {...page, job,
-        ...(chrome.runtime.getManifest().version.startsWith('0.7.') ? {interaction:readBossInteraction(job)} : {})};}}));
+      func: features => {const page = readBossPage(features),job=extractBossJob(page); return {...page, job,
+        ...(features.interaction ? {interaction:readBossInteraction(job)} : {})};}, args: [capabilities]}));
     if (!results[0]?.result) throw Error('Boss 没有返回页面结果');
     return results[0].result;
   }
@@ -56,7 +61,7 @@ function createBossExecutor({getBinding, getJob, request, publish, pause, adoptC
     const b = getBinding(), account = bossAccount(page);
     if (!account || !b || b.account !== account) {
       pause('登录账号改变或无法核对，请在网页检查后重新连接');
-      throw Error('登录账号改变或无法核对');
+      throw bossFailure(account?'ACCOUNT_CHANGED':'ACCOUNT_UNCONFIRMED','登录账号改变或无法核对');
     }
   }
   async function delay(ms, session) {
@@ -146,6 +151,18 @@ function createBossExecutor({getBinding, getJob, request, publish, pause, adoptC
         func: (target,y) => performBossScroll(target,y), args: [command.args.target || 'page',command.args.y]}));
       if(scroll[0]?.result?.error) throw Error(scroll[0].result.error);
       await delay(650, session);
+    } else if (command.action==='inquiry_select') {
+      if(!getJob()?.remote)throw Error('会话定位只能来自本批回复读取');
+      const response=await boundedRead(chrome.scripting.executeScript({target:{tabId:tab.id},world:'ISOLATED',func:args=>selectBossReplyConversation(args),args:[command.args]}));
+      if(response[0]?.result?.error)throw bossFailure(response[0].result.error_code||'INQUIRY_REPLY_OPEN_FAILED',response[0].result.error);
+      const deadline=Date.now()+7000;let matched=false;
+      while(Date.now()<deadline) {
+        const page=await observe(await check(session));identity(page);
+        const c=page.interaction?.conversation;
+        if(c?.identity_complete&&bossIdentityEqual(command.args.identity,c.identity)&&c.messages.some(m=>m.id===command.args.message_id)){matched=true;break;}
+        await delay(200,session);
+      }
+      if(!matched)throw bossFailure('INQUIRY_REPLY_TARGET_MISMATCH','定位后的HR、职位或本次问询编号未能匹配，未读取为目标回复');
     } else if (command.action==='inquiry_check') {
       const response=await boundedRead(chrome.scripting.executeScript({target:{tabId:tab.id},world:'ISOLATED',func:args=>checkBossInquiryDraft(args),args:[command.args]}));
       if(response[0]?.result?.error)throw Error(response[0].result.error);
@@ -155,22 +172,23 @@ function createBossExecutor({getBinding, getJob, request, publish, pause, adoptC
       await check(session);
       if(command.action==='inquiry_send') {
         const filled=await boundedRead(chrome.scripting.executeScript({target:{tabId:tab.id},world:'ISOLATED',func:args=>prepareBossInquirySend(args),args:[command.args]}));
-        if(filled[0]?.result?.error)throw Error(filled[0].result.error);
+        if(filled[0]?.result?.error)throw bossFailure(filled[0].result.error_code||'INQUIRY_NOT_CLICKED',filled[0].result.error);
         const readyDeadline=Date.now()+2500;
-        let ready=false;
+        let ready=false,sendState='unknown';
         while(Date.now()<readyDeadline) {
           await delay(200,session);
           const observed=await observe(await check(session));identity(observed);
           const c=observed.interaction?.conversation;
-          if(!c||!bossIdentityEqual(command.args.identity,c.identity))throw Error('发送前未点击：会话身份变化');
+          if(!c||!bossIdentityEqual(command.args.identity,c.identity))throw bossFailure('INQUIRY_NOT_CLICKED','发送前未点击：会话身份变化');
+          sendState=c.send_state||'unavailable';
           if(c.send_available){ready=true;break;}
         }
-        if(!ready)throw Error('发送前未点击：输入后发送按钮仍不可用');
+        if(!ready)throw bossFailure('INQUIRY_NOT_CLICKED','发送前未点击：发送控件未就绪（'+sendState+'）');
         await check(session);
       }
       const response=await boundedRead(chrome.scripting.executeScript({target:{tabId:tab.id},world:'ISOLATED',
         func:(action,args)=>performBossInquiry(action,args),args:[command.action,command.args]}));
-      if(response[0]?.result?.error)throw Error(response[0].result.error);
+      if(response[0]?.result?.error)throw bossFailure(response[0].result.error_code||'INQUIRY_SEND_UNCERTAIN',response[0].result.error);
       const deadline=Date.now()+7000;
       while(Date.now()<deadline) {
         await delay(400,session);

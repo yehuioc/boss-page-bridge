@@ -31,6 +31,40 @@ test('exposes search controls but never message fields or communication buttons'
   const observed = vm.runInContext('observeBossControls()', context);
   assert.deepEqual(Array.from(observed.controls, c => c.kind), ['search_input', 'search_button']);
 });
+test('neutral greeting preset controls are scoped to the observed notification-settings page',()=>{
+ const {context}=setup();
+ const e={tagName:'DIV',innerText:'您好[愉快]',getAttribute:()=>null};
+ assert.equal(context.bossControlKind(e),null);
+ context.location.href='https://www.zhipin.com/web/geek/notify-set';
+ assert.equal(context.bossControlKind(e).kind,'greeting_button');
+ e.innerText='换微信';assert.equal(context.bossControlKind(e),null);
+ e.innerText='Boss您好，我是19年毕业生';assert.equal(context.bossControlKind(e),null);
+ assert.equal(context.bossBrowseUrl('https://www.zhipin.com/web/geek/notify-set'),'https://www.zhipin.com/web/geek/notify-set');
+});
+test('rendered account outside a narrow viewport is readable without exposing an offscreen click',()=>{
+  const {context}=setup();
+  const account={tagName:'A',innerText:'合成账号',href:'https://www.zhipin.com/web/geek/recommend',isConnected:true,
+    getAttribute:()=>null,getBoundingClientRect:()=>({left:1400,right:1500,top:-100,bottom:-70,width:100,height:30})};
+  context.document.querySelectorAll=selector=>selector==='iframe'?[]:[account];
+  context.document.body={innerText:'合成职位页面'};context.document.title='合成页面';context.document.readyState='complete';context.scrollX=0;context.scrollY=300;
+  vm.runInContext(fs.readFileSync(require('node:path').join(__dirname,'../extension/read-page.js'),'utf8'),context);
+  for(const width of [320,480,800,1200,1920]) {
+    context.innerWidth=width;
+    assert.equal(context.readBossAccount(),'合成账号');assert.equal(context.readBossPage().account,'合成账号');
+    assert.equal(context.readBossPage().browser.controls.length,0,'a vertically offscreen account never becomes a clickable control');
+  }
+});
+test('hidden, unrelated and ambiguous account headers fail closed; both Boss hosts are accepted for identity',()=>{
+  const {context}=setup();let accounts=[];
+  context.document.querySelectorAll=selector=>{assert.equal(selector,'.user-nav .nav-figure a[href]');return accounts;};
+  const account=(name,host='zhipin.com')=>({innerText:name,href:'https://'+host+'/web/geek/recommend',isConnected:true,
+    getBoundingClientRect:()=>({width:100,height:30})});
+  accounts=[account('合成账号')];assert.equal(context.readBossAccount(),'合成账号');
+  accounts=[account('合成账号'),account('另一个账号')];assert.equal(context.readBossAccount(),null);
+  accounts=[account('合成账号','evil.example')];assert.equal(context.readBossAccount(),null);
+  accounts=[account('合成账号')];context.getComputedStyle=()=>({display:'none',visibility:'visible'});assert.equal(context.readBossAccount(),null);
+  context.getComputedStyle=()=>({display:'block',visibility:'hidden'});assert.equal(context.readBossAccount(),null);
+});
 
 test('fills search through browser events and reads the retained value', () => {
   const {context, input, events} = setup();
@@ -94,6 +128,12 @@ test('navigation retains search query but refuses APIs, logout, uploads and exte
     context.url = url;
     assert.equal(vm.runInContext('bossBrowseUrl(url)', context), null);
   }
+});
+test('bare Boss host retains navigation history through canonical URLs; unsafe ports and credentials are refused',()=>{
+  const {context}=setup();
+  assert.equal(context.bossBrowseUrl('https://zhipin.com/jiangmen/?ka=tracking'),'https://www.zhipin.com/jiangmen/');
+  assert.equal(context.bossBrowseUrl('https://zhipin.com/web/geek/jobs?query=合成&city=100010000'),'https://www.zhipin.com/web/geek/jobs?query=%E5%90%88%E6%88%90&city=100010000');
+  for(const raw of ['https://user:secret@www.zhipin.com/','https://www.zhipin.com:444/','http://www.zhipin.com/','https://evil.example/','https://www.zhipin.com/web/geek/resume','https://[malformed'])assert.equal(context.bossBrowseUrl(raw),null,raw);
 });
 
 test('job qualification text is not exposed as a filter option outside a dropdown', () => {

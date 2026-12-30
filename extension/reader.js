@@ -53,7 +53,7 @@ async function boundedRead(promise) {
   let timer;
   try {
     return await Promise.race([promise, new Promise((_, reject) => {
-      timer = setTimeout(() => reject(Error('页面读取超过5秒；未自动重试，迟到结果不会显示')), 5000);
+      timer = setTimeout(() => {const error=Error('页面读取超过5秒；未自动重试，迟到结果不会显示');error.code='PAGE_READ_TIMEOUT';reject(error);}, 5000);
     })]);
   } finally { clearTimeout(timer); }
 }

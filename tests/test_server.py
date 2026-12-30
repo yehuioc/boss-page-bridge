@@ -5,8 +5,10 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 import server
+from errors import BridgeError
 
 
 ORIGIN = 'chrome-extension://' + 'a' * 32
@@ -20,6 +22,45 @@ def sample():
 
 
 class BridgeTests(unittest.TestCase):
+    def test_one_stop_failure_cannot_skip_stopping_the_other_components(self):
+        token=self.pair()
+        with (patch.object(self.service.search,'stop',side_effect=BridgeError('STORAGE_WRITE_FAILED','合成停止记录失败')),
+              patch.object(self.service.assistant,'stop',wraps=self.service.assistant.stop) as model_stop,
+              patch.object(self.service.inquiries,'stop',wraps=self.service.inquiries.stop) as inquiry_stop):
+            code,result=self.call('/assistant/stop',{},token)
+        self.assertEqual(code,200);self.assertFalse(result['stopped'])
+        self.assertEqual(result['errors'][0]['component'],'search')
+        model_stop.assert_called_once();inquiry_stop.assert_called_once()
+        self.assertEqual(self.service.state.last_diagnostic['phase'],'stop:search')
+
+    def test_diagnostic_codes_cross_http_and_a_failed_component_does_not_break_the_report(self):
+        token=self.pair()
+        code,result=self.call('/search/start',{'keywords':['合成测试岗位']},token)
+        self.assertEqual(code,400);self.assertEqual(result['error_code'],'BROWSER_NOT_CONNECTED')
+        self.assertEqual(self.service.state.last_diagnostic['code'],'BROWSER_NOT_CONNECTED')
+        with patch.object(self.service.assistant,'view',side_effect=RuntimeError('synthetic view failure')):
+            code,result=self.call('/assistant/state',{},token)
+            self.assertEqual(code,500);self.assertEqual(result['error_code'],'INTERNAL_ERROR')
+            code,report=self.call('/assistant/diagnostics',{},token)
+            self.assertEqual(code,200);self.assertEqual(report['components']['assistant']['status'],'unavailable')
+            self.assertIn('search',report['components'])
+        old=self.service.state.last_diagnostic['code'];restarted=server.State(self.temp.name)
+        self.assertEqual(restarted.last_diagnostic['code'],old)
+
+    def test_independent_account_observation_is_bounded_and_does_not_require_click_controls(self):
+        self.assertEqual(server.validate_snapshot({**sample(),'account':'合成账号'})['account'],'合成账号')
+        self.assertIsNone(server.validate_snapshot({**sample(),'account':None})['account'])
+        for value in ('','x'*101,{},False):
+            with self.subTest(value=value),self.assertRaises(ValueError):
+                server.validate_snapshot({**sample(),'account':value})
+
+    def test_rejected_framed_bodies_return_json_instead_of_connection_resets(self):
+        for _ in range(12):
+            status, result = self.call('/assistant/state', {'padding':'x'*8192}, origin=None)
+            self.assertEqual(status,403);self.assertIn('error',result)
+        status, result=self.call('/search/state',{},host='evil.example')
+        self.assertEqual(status,403);self.assertIn('Host',result['error'])
+
     def test_search_routes_require_authorization_and_workflow_lease_blocks_manual_commands(self):
         token=self.pair()
         self.assertEqual(self.call('/search/state', {}, origin=None)[0],403)
@@ -37,7 +78,7 @@ class BridgeTests(unittest.TestCase):
     def test_06_transport_requires_fresh_snapshot_for_exact_command(self):
         token=self.pair();s=self.service.state
         binding={'tab_id':12,'session':'12345678-1234-1234-1234-123456789abc','url':'https://www.zhipin.com/web/geek/jobs'}
-        poll={'binding':binding,'busy':False,'version':'0.6.0','server_id':s.server_id}
+        poll={'binding':binding,'busy':False,'version':server.workbench.version(),'server_id':s.server_id}
         s.poll(poll);transport=server.BridgeTransport(s);transport.acquire()
         output=[];failures=[]
         def run():
@@ -66,7 +107,7 @@ class BridgeTests(unittest.TestCase):
         token = self.pair()
         server_id = self.call('/ping', {}, token)[1]['server_id']
         binding = {'tab_id': 12, 'session': '12345678-1234-1234-1234-123456789abc', 'url': 'https://www.zhipin.com/web/geek/jobs'}
-        poll = {'binding': binding, 'busy': False, 'version': '0.5.3', 'server_id': server_id,
+        poll = {'binding': binding, 'busy': False, 'version': server.workbench.version(), 'server_id': server_id,
                 'runtime': {'runner': 'background', 'panels': 0, 'tab_active': False, 'window_state': 'minimized'}}
         self.assertEqual(self.call('/poll', poll, token)[0], 200)
         self.assertEqual(self.call('/status', origin=None, method='GET')[1]['runtime'], poll['runtime'])
@@ -84,7 +125,7 @@ class BridgeTests(unittest.TestCase):
         token = self.pair()
         s = self.service.state
         binding = {'tab_id': 12, 'session': '12345678-1234-1234-1234-123456789abc', 'url': 'https://www.zhipin.com/web/geek/jobs'}
-        poll = {'binding': binding, 'busy': False, 'version': '0.5.0', 'server_id': s.server_id}
+        poll = {'binding': binding, 'busy': False, 'version': server.workbench.version(), 'server_id': s.server_id}
         self.call('/poll', poll, token)
         key = s.control_key
         command = self.call('/control', {'action': 'read', 'args': {}}, key, origin=None)[1]
@@ -120,6 +161,8 @@ class BridgeTests(unittest.TestCase):
         self.temp.cleanup()
 
     def call(self, path, body=None, token='', origin=ORIGIN, host=None, method='POST'):
+        if path == '/poll' and isinstance(body, dict):
+            body = {'version': server.workbench.version(), 'server_id': self.service.state.server_id, **body}
         connection = http.client.HTTPConnection('127.0.0.1', self.service.server_port, timeout=3)
         headers = {'Content-Type': 'application/json'}
         if origin is not None:
@@ -227,9 +270,9 @@ class BridgeTests(unittest.TestCase):
         token = self.pair()
         binding = {'tab_id': 12, 'session': '12345678-1234-1234-1234-123456789abc', 'url': 'https://www.zhipin.com/web/geek/jobs'}
         key = self.service.state.control_key
-        self.call('/poll', {'binding': binding, 'busy': False}, token)
+        self.assertEqual(self.call('/poll', {'binding': binding, 'busy': False, 'version': '0.7.9'}, token)[0], 400)
         self.assertEqual(self.call('/control', {'action': 'navigate', 'args': {'url': binding['url']}}, key, origin=None)[0], 400)
-        self.call('/poll', {'binding': binding, 'busy': False, 'version': '0.4.0'}, token)
+        self.call('/poll', {'binding': binding, 'busy': False}, token)
         for path in ['https://www.zhipin.com/logout/', 'https://www.zhipin.com/wapi/send', 'https://evil.example/']:
             self.assertEqual(self.call('/control', {'action': 'navigate', 'args': {'url': path}}, key, origin=None)[0], 400)
         self.assertEqual(self.call('/control', {'action': 'input', 'args': {'key': 'bad', 'ref': 'c0', 'value': 'AI'}}, key, origin=None)[0], 400)

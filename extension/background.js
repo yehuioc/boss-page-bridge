@@ -5,14 +5,17 @@ const BASE = 'http://127.0.0.1:8926', ALARM = 'boss-runner-wakeup';
 const panels = new Set();
 let token = '', binding = null, active = null, snapshot = null, connected = false;
 let message = '请先连接本机，再连接当前 Boss 页。', timer, ticking = false, initialized, lastTick = 0, writes = Promise.resolve(), generation = 0;
-let searchState = null, workflowActive = false, searchChecked = 0, searchView = 'state';
+let searchState = null, workflowActive = false, workflowKnown = false, searchChecked = 0, searchView = 'state';
 let assistantState = null, assistantTimer;
+let bindingInProgress=false, statusWarning='', persistentWarning='';
+let taskStopping=false;
+const stoppedJobs=new Set();
 const chatTabs = new Map();
 const version = () => chrome.runtime.getManifest().version;
 const wireBinding = () => binding ? {tab_id: binding.tab_id, session: binding.session, url: binding.url} : null;
 const executor = createBossExecutor({getBinding: () => binding, getJob: () => active, request,
   publish: page => {snapshot = page; chrome.storage.session.set({bossSnapshot: page}); broadcast();}, pause, adoptChatTab});
-function state() {return {version: version(), paired: !!token, binding: binding ? {tab_id: binding.tab_id, session: binding.session, url: binding.url} : null, busy: !!active, connected, message, snapshot, search:searchState, workflow_active:workflowActive, assistant:assistantState};}
+function state() {return {version: version(), paired: !!token, binding: binding ? {tab_id: binding.tab_id, session: binding.session, url: binding.url} : null, busy: !!active||bindingInProgress||taskStopping, connecting:bindingInProgress, connected, message, ui_warning:[persistentWarning,statusWarning].filter(Boolean).join('\n'),snapshot, search:searchState, workflow_known:workflowKnown, workflow_active:workflowKnown?workflowActive:null, assistant:assistantState};}
 async function adoptChatTab(expected, observe) {
   const job=active,b=binding;
   if(!job?.remote||!b||!['inquiry_contact','inquiry_continue'].includes(job.action))return;
@@ -34,20 +37,24 @@ async function adoptChatTab(expected, observe) {
 async function refreshAssistant() {
   clearTimeout(assistantTimer);
   if(!token||!panels.size)return;
-  try {assistantState=await request('/assistant/state',{}); if(searchState?.run)searchState=await request('/search/'+searchView,{});broadcast();}
-  catch(error){message='助手状态读取失败：'+error.message;broadcast();}
+  try {assistantState=await request('/assistant/state',{});workflowActive=!!assistantState.workflow_active;workflowKnown=true; if(searchState?.run)searchState=await request('/search/'+searchView,{});statusWarning='';broadcast();}
+  catch(error){statusWarning='状态显示未更新：'+error.message;broadcast();}
   finally {if(panels.size&&token)assistantTimer=setTimeout(refreshAssistant,2500);}
 }
 function broadcast() {for (const port of panels) {try {port.postMessage(state());} catch (_) {panels.delete(port);}}}
 function persist() {
-  const value = {binding: binding ? {...binding} : null, flight: active ? {id: active.id, session: active.session, remote: active.remote} : null, message, lastTick};
+  const value = {binding: binding ? {...binding} : null, flight: active ? {id: active.id, session: active.session, remote: active.remote} : null, message, persistent_warning:persistentWarning,lastTick};
   writes = writes.catch(() => {}).then(() => chrome.storage.session.set({bossRunner: value})); return writes;
 }
 async function request(path, body) {
-  const response = await fetch(BASE + path, {method: 'POST', credentials: 'omit', redirect: 'error',
+  let response;
+  try {response = await fetch(BASE + path, {method: 'POST', credentials: 'omit', redirect: 'error',
     headers: {'Content-Type': 'application/json', ...(token ? {Authorization: 'Bearer ' + token} : {})},
-    body: JSON.stringify(body), signal: AbortSignal.timeout(5000)});
-  const result = await response.json(); if (!response.ok) throw Error(result.error || '本机服务拒绝请求'); return result;
+    body: JSON.stringify(body), signal: AbortSignal.timeout(path==='/assistant/auth'?12000:5000)});}catch(error){
+    throw bossFailure(error.name==='TimeoutError'?'BRIDGE_TIMEOUT':'BRIDGE_UNREACHABLE','本机服务请求失败：'+error.message);
+  }
+  let result;try{result=await response.json();}catch(_){throw bossFailure('BRIDGE_PROTOCOL_ERROR','本机服务未返回有效 JSON');}
+  if (!response.ok) throw bossFailure(result.error_code||'BRIDGE_REJECTED',result.error || '本机服务拒绝请求'); return result;
 }
 async function restoreTab(old) {
   if (!old || typeof old.auto_discardable !== 'boolean') return;
@@ -57,9 +64,11 @@ async function restoreTab(old) {
 function pause(reason = '已停止接管；配对保留，继续时请重新连接当前页。') {
   const old = binding;
   generation++;
-  binding = null; connected = false; workflowActive = false; message = reason; clearTimeout(timer);
+  chatTabs.clear();
+  binding = null; connected = false; workflowActive = false; workflowKnown = false; message = reason; clearTimeout(timer);
+  statusWarning='';
   active?.abort.abort();
-  persist(); chrome.alarms.clear(ALARM).catch(() => {}); broadcast();
+  persist(); (token?chrome.alarms.create(ALARM,{periodInMinutes:1}):chrome.alarms.clear(ALARM)).catch(() => {}); broadcast();
   restoreTab(old);
   if (token && old) {
     request('/diagnostic', {error: ('[' + old.session + '] ' + reason).slice(0, 1000)}).catch(() => {});
@@ -75,6 +84,7 @@ async function init() {
     const saved = await chrome.storage.session.get(['bossRunner', 'bossSnapshot']);
     binding = saved.bossRunner?.binding || null; snapshot = saved.bossSnapshot || null;
     message = saved.bossRunner?.message || message; lastTick = saved.bossRunner?.lastTick || Date.now();
+    persistentWarning=saved.bossRunner?.persistent_warning||'';
     if (binding) {
       try {
         if (saved.bossRunner.flight) throw Error('后台执行器曾中断，未重放未完成操作，请核对页面后重新连接');
@@ -87,32 +97,45 @@ async function init() {
         await chrome.alarms.create(ALARM, {periodInMinutes: 1}); schedule(0);
       } catch (error) {pause(error.message);}
     }
+    if(token&&!binding){await chrome.alarms.create(ALARM,{periodInMinutes:1});schedule(0);}
     return state();
   })(); return initialized;
 }
-function schedule(ms = 1500) {clearTimeout(timer); if (binding && token) timer = setTimeout(tick, ms);}
+function schedule(ms = 1500) {clearTimeout(timer); if (token) timer = setTimeout(tick, ms);}
 async function tick() {
   if (ticking) return; ticking = true;
   try {
-    if (!binding || !token) return;
+    if (!token) return;
+    if(!binding){
+      const result=await request('/poll',{status_only:true,version:version()});
+      workflowActive=!!result.workflow_active;workflowKnown=true;connected=false;
+      return;
+    }
     if (lastTick && Date.now() - lastTick > 20000) {pause('浏览器运行曾暂停或电脑休眠，请核对页面后重新连接'); return;}
     lastTick = Date.now();
     const tab = await executor.check(binding.session); // A real Chrome API observation also resets worker idle time.
     const window = await chrome.windows.get(tab.windowId);
     const sent = wireBinding(), serverId = binding.server_id;
-    const result = await request('/poll', {binding: sent, busy: !!active, version: version(), server_id: serverId,
+    const executing=active?.remote?{id:active.id,session:active.session}:null;
+    const result = await request('/poll', {binding: sent, busy: !!active||taskStopping, version: version(), server_id: serverId,
       runtime: {runner: 'background', panels: panels.size, tab_active: !!tab.active, window_state: window.state || 'normal'},
-      executing: active?.remote ? {id: active.id, session: active.session} : null});
+      executing});
     if (!binding || binding.session !== sent.session) return;
     if (result.server_id !== serverId) {pause('本机服务已重启，请重新连接'); return;}
     connected = true;
-    workflowActive = !!result.workflow_active;
+    workflowActive = !!result.workflow_active;workflowKnown=true;
+    if (result.cancel&&!taskStopping&&!stoppedJobs.has(executing?.id)) {
+      if(result.cancel_reason==='USER_STOPPED'){
+        if(active){active.taskStopped=true;stoppedJobs.add(active.id);active.abort.abort();}
+        workflowActive=false;workflowKnown=true;message='任务已停止，Boss连接保留';
+      }else{pause('本次操作已取消或过期，未继续执行');return;}
+    }
+    if (result.command && !active&&!taskStopping) runJob(result.command, true).catch(() => {});
     if (panels.size && Date.now()-searchChecked>5000) {
       searchChecked = Date.now();
-      searchState = await request('/search/' + searchView, {});
+      try{searchState = await request('/search/' + searchView, {});statusWarning='';}
+      catch(error){statusWarning='状态显示未更新：'+error.message;}
     }
-    if (result.cancel) {pause('本次操作已取消或过期，未继续执行'); return;}
-    if (result.command && !active) runJob(result.command, true).catch(() => {});
     await persist();
   } catch (error) {pause('连接已暂停：' + error.message);}
   finally {ticking = false; broadcast(); schedule();}
@@ -124,7 +147,7 @@ async function runJob(command, remote) {
   active = job; const previous = snapshot; snapshot = null;
   chrome.storage.session.set({bossSnapshot: null});
   message = '正在操作绑定的 Boss 页；可以关闭侧栏或切换标签页。'; broadcast();
-  let error = null, timeout, cancelled;
+  let error = null, code=null, timeout, cancelled;
   try {
     await persist();
     const interrupted = new Promise((_, reject) => {
@@ -137,10 +160,11 @@ async function runJob(command, remote) {
     message = '已自动回传；后台浏览已开启，明确停止才结束接管。';
   } catch (failure) {
     error = failure.message;
+    code=bossCode(failure,'BROWSER_EXECUTION_FAILED');
     if (binding?.session === command.session) message = '本次操作未完成：' + error;
   } finally {
     clearTimeout(timeout); if (cancelled) job.abort.signal.removeEventListener('abort', cancelled);
-    if (remote) await request('/result', {id: command.id, session: command.session, error}).catch(failure => {
+    if (remote&&!job.taskStopped) await request('/result', {id: command.id, session: command.session, error,error_code:code}).catch(failure => {
       if (binding?.session === command.session) pause('执行结果未接入：' + failure.message);
     });
     active = null; await persist(); broadcast(); schedule(0);
@@ -154,20 +178,55 @@ async function selectBossTab() {
 async function handle(action, args = {}) {
   await init();
   if (action === 'state') return state();
+  if(action==='stop_task') {
+    taskStopping=true;
+    if(active){active.taskStopped=true;stoppedJobs.add(active.id);active.abort.abort();}
+    while(stoppedJobs.size>30)stoppedJobs.delete(stoppedJobs.values().next().value);
+    broadcast();
+    try {
+      const result=await request('/assistant/stop-task',{});
+      if(!result.stopped)throw Error('部分后台组件未停止');
+      workflowActive=false;workflowKnown=true;message='任务已停止，Boss连接保留';statusWarning='';
+      try {
+        assistantState=await request('/assistant/state',{});workflowActive=!!assistantState.workflow_active;workflowKnown=true;
+        searchState=await request('/search/state',{});
+      }catch(error){statusWarning='任务已停止，状态显示未更新：'+error.message;}
+    }catch(error){pause('停止任务未获确认，Boss连接已断开');persistentWarning=error.message;}
+    finally{taskStopping=false;await persist();broadcast();schedule(0);}
+    return state();
+  }
+  if(action==='outreach_start') {
+    if(!binding)throw bossFailure('BROWSER_NOT_CONNECTED','请先连接Boss，再开始查找');
+    if(taskStopping||bindingInProgress||active)throw bossFailure('BROWSER_BUSY','当前操作尚未结束');
+    const result=await request('/outreach/start',args);
+    assistantState={...(assistantState||{}),outreach:result};workflowActive=result.status==='running';workflowKnown=true;
+    broadcast();return state();
+  }
+  if(action==='outreach_state') {
+    const result=await request('/outreach/state',{});
+    assistantState={...(assistantState||{}),outreach:result};broadcast();return state();
+  }
+  if(action==='diagnostics')return request('/assistant/diagnostics',{});
+  if(bindingInProgress&&['bind','pair','read','focus','open_candidate','search_start','inquiry_prepare','inquiry_approve'].includes(action))throw bossFailure('BROWSER_BUSY','连接正在进行，请等待或立即停止');
   if (['assistant_state','assistant_analyze','assistant_auth','inquiry_prepare','inquiry_template','inquiry_approve','inquiry_replies','inquiry_analyze_replies'].includes(action)) {
     const paths={assistant_state:'/assistant/state',assistant_analyze:'/assistant/analyze',assistant_auth:'/assistant/auth',
       inquiry_prepare:'/inquiries/prepare',inquiry_template:'/inquiries/template',inquiry_approve:'/inquiries/approve',inquiry_replies:'/inquiries/replies',inquiry_analyze_replies:'/inquiries/analyze-replies'};
     const result=await request(paths[action],args);
     if(action==='assistant_auth')return result;
-    assistantState=await request('/assistant/state',{});
-    if(action.startsWith('inquiry_')&&action!=='inquiry_analyze_replies')workflowActive=['preparing','sending'].includes(assistantState.inquiries?.status);
+    if(action==='assistant_state'){assistantState=result;workflowActive=!!result.workflow_active;workflowKnown=true;broadcast();return state();}
+    if(['assistant_analyze','inquiry_analyze_replies'].includes(action))assistantState={...(assistantState||{}),assistant:result};
+    else {assistantState={...(assistantState||{}),inquiries:result};if(['preparing','sending'].includes(result.status)){workflowActive=true;workflowKnown=true;}}
+    try{assistantState=await request('/assistant/state',{});workflowActive=!!assistantState.workflow_active;workflowKnown=true;statusWarning='';}
+    catch(error){statusWarning='操作已接收，状态显示未更新：'+error.message;}
     broadcast();return state();
   }
   if (['search_state','search_start','search_stop','search_library'].includes(action)) {
     const path = {'search_state':'state','search_start':'start','search_stop':'stop','search_library':'library'}[action];
     searchState = await request('/search/' + path, action === 'search_start' ? args : {});
     searchView = path === 'library' ? 'library' : 'state';
-    if(path !== 'library') workflowActive = ['running','stopping'].includes(searchState.run?.status);
+    if(action==='search_start'&&['running','stopping'].includes(searchState.run?.status)){workflowActive=true;workflowKnown=true;}
+    try{assistantState=await request('/assistant/state',{});workflowActive=!!assistantState.workflow_active;workflowKnown=true;statusWarning='';}
+    catch(error){statusWarning='状态显示未更新：'+error.message;}
     broadcast(); return state();
   }
   if (action === 'search_export') return request('/search/export', args);
@@ -176,28 +235,40 @@ async function handle(action, args = {}) {
     if (!binding || !searchState?.run?.candidates?.[args.url]) throw Error('请先连接 Boss，并选择已保存的候选');
     return runJob({id:crypto.randomUUID(),session:binding.session,action:'open_job',args:{url:args.url},expires:Date.now()/1000+25},false);
   }
-  if (action === 'stop') {pause(); await request('/assistant/stop',{}).catch(()=>{});await persist();return state();}
+  if (action === 'stop') {
+    pause();
+    try {
+      const result=await request('/assistant/stop',{});
+      persistentWarning=result.stopped===false?'[STOP_PARTIAL] 浏览器已停止，但本机部分组件停止失败；请导出故障诊断。':'';
+    }catch(error){persistentWarning='[STOP_SYNC_FAILED] 浏览器已停止，但本机后台停止未获回执：'+error.message;}
+    await persist();broadcast();return state();
+  }
   if (action === 'ping') {const result = await request('/ping', {}); message = result.message; broadcast(); return state();}
   if (action === 'pair') {
     if (active) throw Error('请先停止当前操作');
     pause(); const result = await request('/pair', {code: String(args.code || '').trim()});
-    token = result.token; await chrome.storage.local.set({token}); message = result.message; broadcast(); return state();
+    token = result.token; await chrome.storage.local.set({token}); message = result.message; await chrome.alarms.create(ALARM,{periodInMinutes:1});schedule(0);broadcast(); return state();
   }
   if (action === 'bind') {
     if (active) throw Error('请先停止当前操作并等待结束，再连接其他页面');
+    bindingInProgress=true;
+    try {
     pause(); const selectedGeneration = generation; executor.reset(); snapshot = null;
     const tab = await selectBossTab(), server = await request('/ping', {});
     const page = await executor.observe(tab), account = bossAccount(page);
     if (selectedGeneration !== generation) throw Error('连接过程已被停止，未开启接管');
-    if (page.blocker || !account) throw Error('未能确认当前 Boss 登录账号；请在网页正常登录后再连接');
+    if (page.blocker)throw bossFailure('PAGE_BLOCKED','Boss 页面要求登录或验证；请在网页处理后连接');
+    if (!account) throw bossFailure('ACCOUNT_UNCONFIRMED','未能从顶部账号栏确认当前 Boss 登录账号；请导出诊断，保留现有登录。页面：'+page.url);
     const session = crypto.randomUUID();
     binding = {tab_id: tab.id, session, url: tab.url, account, server_id: server.server_id, auto_discardable: tab.autoDiscardable, history: []}; lastTick = Date.now();
     try {
       await chrome.tabs.update(tab.id, {autoDiscardable: false}); await executor.check(session);
       await request('/poll', {binding: wireBinding(), busy: true, version: version(), server_id: binding.server_id});
       connected = true; await persist(); await chrome.alarms.create(ALARM, {periodInMinutes: 1}); schedule(0);
-      return await runJob({id: crypto.randomUUID(), session, action: 'read', args: {}, expires: Date.now() / 1000 + 25}, false);
+      await runJob({id: crypto.randomUUID(), session, action: 'read', args: {}, expires: Date.now() / 1000 + 25}, false);
     } catch (error) {if (binding?.session === session) pause(error.message); throw error;}
+    }finally{bindingInProgress=false;broadcast();}
+    return state();
   }
   if (action === 'read' || action === 'focus') {
     if (workflowActive) throw Error('找岗任务正在浏览；请先停止任务再手动操作');
@@ -211,7 +282,13 @@ chrome.action.onClicked.addListener(tab => {chrome.sidePanel.open({windowId: tab
 const trustedPanel = sender => sender?.id === chrome.runtime.id && sender.url === chrome.runtime.getURL('popup.html');
 chrome.runtime.onMessage.addListener((value, sender, reply) => {
   if (!trustedPanel(sender)) return false;
-  handle(value.action, value.args).then(result => reply({result}), error => reply({error: error.message})); return true;
+  handle(value.action, value.args).then(result => reply({result}), error => {
+    if(value.action==='bind') {
+      message='连接未完成：'+error.message;persist();broadcast();
+      if(token)request('/diagnostic',{error:message.slice(0,1000),code:bossCode(error,'BROWSER_BIND_FAILED'),phase:'bind'}).catch(()=>{});
+    }
+    reply({error:error.message,error_code:bossCode(error,'BROWSER_REQUEST_FAILED')});
+  }); return true;
 });
 chrome.runtime.onConnect.addListener(port => {
   if (port.name !== 'boss-panel' || !trustedPanel(port.sender)) return port.disconnect();
@@ -222,7 +299,7 @@ chrome.tabs.onCreated?.addListener(tab=>{
   if(active?.remote&&binding&&tab.openerTabId===binding.tab_id&&['inquiry_contact','inquiry_continue'].includes(active.action))
     chatTabs.set(tab.id,{command:active.id,opener:tab.openerTabId});
 });
-chrome.alarms.onAlarm.addListener(event => {if (event.name === ALARM) init().then(() => {if (binding) schedule(0); else chrome.alarms.clear(ALARM);});});
+chrome.alarms.onAlarm.addListener(event => {if (event.name === ALARM) init().then(() => {if (token) schedule(0); else chrome.alarms.clear(ALARM);});});
 chrome.runtime.onStartup.addListener(() => init()); chrome.runtime.onInstalled.addListener(() => init());
 chrome.tabs.onRemoved.addListener(id => {init().then(() => {if (binding?.tab_id === id) pause('绑定 Boss 页已关闭，接管已停止');});});
 chrome.tabs.onUpdated.addListener((id, change) => {init().then(async () => {

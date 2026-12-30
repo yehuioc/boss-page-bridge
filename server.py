@@ -9,12 +9,18 @@ import secrets
 import struct
 import threading
 import time
+import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit, parse_qsl, urlencode
 from job_search import SearchManager, Cancelled
 from assistant import AssistantManager
 from inquiries import InquiryManager, identity_value
+from outreach import OutreachManager
+from errors import BridgeError, error_code
+from storage import write_json
+from diagnostics import report as diagnostic_report
+import workbench
 
 ROOT = Path(__file__).resolve().parent
 EXTENSION = re.compile(r'chrome-extension://[a-p]{32}\Z')
@@ -39,8 +45,9 @@ def validate_interaction(value):
     convo = value['conversation']
     if convo is not None:
         fields = {'identity', 'messages', 'composer_empty', 'editor_available', 'send_available', 'identity_complete', 'truncated'}
-        if (not isinstance(convo, dict) or not fields <= set(convo) <= fields | {'draft_matches'}
-                or any(type(convo[k]) is not bool for k in set(convo) - {'identity', 'messages'})
+        if (not isinstance(convo, dict) or not fields <= set(convo) <= fields | {'draft_matches','send_state'}
+                or any(type(convo[k]) is not bool for k in set(convo) - {'identity', 'messages','send_state'})
+                or 'send_state' in convo and convo['send_state'] not in ('ready','missing','disabled','offscreen','covered')
                 or not isinstance(convo['messages'], list) or len(convo['messages']) > 80):
             raise ValueError('选中会话结构无效')
         if convo['identity_complete']:
@@ -70,6 +77,7 @@ def browse_url(value):
     clean = boss_url(value)
     path = urlsplit(clean).path
     if not (re.fullmatch(r'/job_detail/[^/]+\.html', path) or re.fullmatch(r'/web/geek/(jobs|recommend|chat)', path)
+            or path == '/web/geek/notify-set'
             or re.fullmatch(r'/(?:jiangmen/|c\d+/)?', path) or re.fullmatch(r'/gongsi/(?:job/)?[^/]+\.html', path)):
         raise ValueError('只允许 Boss 的职位、公司和浏览页面')
     keys = {'query', 'city', 'experience', 'degree', 'salary', 'jobType', 'industry', 'scale', 'stage', 'position'}
@@ -79,7 +87,7 @@ def browse_url(value):
 
 def validate_snapshot(body):
     required = {'url', 'title', 'text', 'truncated', 'links', 'frames', 'ready', 'captured_at', 'scope'}
-    optional = {'job', 'salary_image', 'viewport', 'salary_regions', 'selected_detail', 'browser', 'jobs', 'navigation_url', 'blocker', 'binding_session', 'command_id', 'interaction'}
+    optional = {'job', 'salary_image', 'viewport', 'salary_regions', 'selected_detail', 'browser', 'jobs', 'navigation_url', 'blocker', 'binding_session', 'command_id', 'interaction', 'account'}
     if not isinstance(body, dict) or not required <= set(body) or set(body) - required - optional:
         raise ValueError('页面结果结构无效')
     for key, limit in [('title', 500), ('text', 40000), ('captured_at', 50)]:
@@ -98,6 +106,8 @@ def validate_snapshot(body):
             raise ValueError('链接内容无效')
         links.append({'text': link['text'], 'url': boss_url(link['url'])})
     safe = {**body, 'url': boss_url(body['url']), 'links': links}
+    if 'account' in body and body['account'] is not None and (not isinstance(body['account'],str) or not 1<=len(body['account'].strip())<=100):
+        raise ValueError('账号栏观察无效')
     if 'interaction' in body:
         safe['interaction'] = validate_interaction(body['interaction'])
     if safe.get('blocker') not in (None, 'login_required', 'verification_required'):
@@ -115,7 +125,7 @@ def validate_snapshot(body):
             if 'context' in c and (not isinstance(c['context'], str) or len(c['context']) > 400):
                 raise ValueError('控件上下文无效')
             if (not isinstance(c['ref'], str) or not re.fullmatch(r'c\d{1,2}', c['ref'])
-                    or c['kind'] not in ('search_input', 'search_button', 'filter', 'filter_option', 'job_link', 'page_link')
+                    or c['kind'] not in ('search_input', 'search_button', 'filter', 'filter_option', 'job_link', 'page_link', 'greeting_input', 'greeting_button')
                     or not isinstance(c['label'], str) or len(c['label']) > 200
                     or c['value'] is not None and (not isinstance(c['value'], str) or len(c['value']) > 100)):
                 raise ValueError('控件字段无效')
@@ -212,24 +222,46 @@ class State:
         self.stopped = set()
         self.commands = {}
         self.last_error = None
+        self.last_diagnostic = None
+        self.diagnostics = []
+        try:
+            diagnostics_path=self.directory/'diagnostics.json'
+            if diagnostics_path.exists():
+                self.diagnostics=json.loads(diagnostics_path.read_text('utf-8'))[-200:]
+                self.last_diagnostic=self.diagnostics[-1] if self.diagnostics else None
+        except (OSError,ValueError,TypeError):
+            self.last_diagnostic={'code':'DIAGNOSTIC_READ_FAILED','phase':'startup','message':'旧诊断记录未能读取','time':time.time()}
         self.blocker = None
         self.client_version = None
         self.server_id = secrets.token_hex(16)
         self.runtime = None
         self.workflow_owner = None
+        self.background_active = lambda: False
         self.inquiry_authorize = lambda *args: False
         self.latest_capture = None
         self.filter_catalog = []
         self.control_key = secrets.token_urlsafe(32)
+        self.ui_token = secrets.token_urlsafe(32)
         (self.directory / 'control.key').write_text(self.control_key, encoding='utf-8')
         self.auth_file = self.directory / 'connection.json'
         self.auth = json.loads(self.auth_file.read_text('utf-8')) if self.auth_file.exists() else None
 
     def write(self, name, value):
-        destination = self.directory / name
-        temporary = destination.with_suffix('.tmp')
-        temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding='utf-8')
-        temporary.replace(destination)
+        write_json(self.directory/name,value)
+
+    def diagnostic(self, code, message, phase, detail=None):
+        with self.lock:
+            entry={'code':code,'phase':phase,'message':message[:1000],'time':time.time()}
+            if detail:
+                entry['traceback']=detail[-12000:]
+            self.last_diagnostic=entry
+            self.diagnostics=(self.diagnostics+[entry])[-200:]
+            try:
+                self.write('diagnostics.json',self.diagnostics)
+                self.write('last-diagnostic-report.json',diagnostic_report(self.directory,
+                    {'connected':bool(self.binding),'client_version':self.client_version,'last_error':message[:1000]}))
+            except (OSError,BridgeError):
+                entry['persistence_error']='诊断文件写入失败；本条仍保留在当前服务内存'
 
     def pair(self, origin, body):
         if not isinstance(body, dict) or set(body) != {'code'} or not isinstance(body['code'], str):
@@ -253,6 +285,12 @@ class State:
         self.last_seen = time.time()
 
     def poll(self, body):
+        if isinstance(body, dict) and body.get('status_only') is True:
+            if set(body) != {'status_only', 'version'} or not worker_version(body['version']):
+                raise ValueError('只读状态心跳无效')
+            # Do not touch binding, last_poll, client_version or command delivery.
+            return {'status_only': True, 'server_id': self.server_id, 'command': None,
+                    'workflow_active': bool(self.workflow_owner) or self.background_active()}
         if not isinstance(body, dict) or not {'binding', 'busy'} <= set(body) or set(body) - {'binding', 'busy', 'version', 'server_id', 'executing', 'runtime'} or type(body['busy']) is not bool:
             raise ValueError('连接状态无效')
         if worker_version(body.get('version')) and body.get('server_id') != self.server_id:
@@ -286,13 +324,13 @@ class State:
             self.stopped.add(previous['session'])
             for c in self.commands.values():
                 if c['session'] == previous['session'] and c['status'] in ('pending', 'sent'):
-                    c.update(status='cancelled', error='用户停止或重新连接')
+                    c.update(status='cancelled', error='用户停止或重新连接',error_code='BROWSER_SESSION_CHANGED')
         self.binding = binding
         self.last_poll = time.time()
         command = None
         for c in self.commands.values():
             if c['status'] in ('pending', 'sent') and c['expires'] <= time.time():
-                c.update(status='expired', error='指令超时，未重发')
+                c.update(status='expired', error='指令超时，未重发',error_code='BROWSER_COMMAND_TIMEOUT')
             if binding and not body['busy'] and c['status'] == 'pending' and c['session'] == binding['session']:
                 c['status'] = 'sent'
                 c['sent_at'] = time.time()
@@ -300,7 +338,9 @@ class State:
                 break
         running = self.commands.get(executing['id']) if executing else None
         cancel = executing['id'] if executing and (not running or running['session'] != executing['session'] or running['status'] in ('cancelled', 'expired')) else None
-        return {'command': command, 'server_id': self.server_id, 'cancel': cancel, 'workflow_active': bool(self.workflow_owner)}
+        return {'command': command, 'server_id': self.server_id, 'cancel': cancel,
+                'cancel_reason': running.get('error_code') if cancel and running else None,
+                'workflow_active': bool(self.workflow_owner) or self.background_active()}
 
     def enqueue(self, body, owner=None):
         if body == {'action': 'stop', 'args': {}}:
@@ -336,6 +376,12 @@ class State:
             if (not owner or owner != self.workflow_owner or not str(self.client_version).startswith('0.7.')
                     or not self.inquiry_authorize(action, args, self.binding['session'])):
                 raise PermissionError('仅允许执行已确认批次的单次问询；普通控制入口不能发送')
+        elif action == 'inquiry_select' and owner and owner == self.workflow_owner and set(args) == {'identity','message_id'}:
+            identity_value(args['identity'])
+            if not isinstance(args['message_id'],str) or not 1<=len(args['message_id'])<=100:
+                raise ValueError('本次问询编号无效')
+            if not re.fullmatch(r'0\.7\.\d+',str(self.client_version)) or int(self.client_version.split('.')[2])<7:
+                raise BridgeError('INQUIRY_REPLY_SELECTION_UNSUPPORTED','自动定位本批会话需要0.7.7或更新扩展；未触发沟通按钮')
         elif action == 'inquiry_check' and owner and owner == self.workflow_owner and set(args) == {'identity', 'text'}:
             identity_value(args['identity'])
             if not isinstance(args['text'], str) or not 1 <= len(args['text']) <= 500:
@@ -355,7 +401,7 @@ class State:
         return command
 
     def result(self, body):
-        if not isinstance(body, dict) or set(body) != {'id', 'session', 'error'}:
+        if not isinstance(body, dict) or not {'id', 'session', 'error'} <= set(body) <= {'id','session','error','error_code'}:
             raise ValueError('执行回执格式无效')
         c = self.commands.get(body['id'])
         if (not c or c['status'] != 'sent' or c['expires'] <= time.time() or c['session'] != body['session']
@@ -363,7 +409,12 @@ class State:
             raise ValueError('迟到或失效的执行回执')
         if body['error'] is not None and (not isinstance(body['error'], str) or len(body['error']) > 1000):
             raise ValueError('错误回执无效')
-        c.update(status='failed' if body['error'] else 'done', error=body['error'])
+        code=body.get('error_code')
+        if code is not None and (not isinstance(code,str) or not re.fullmatch(r'[A-Z][A-Z0-9_]{2,63}',code)):
+            raise ValueError('错误代码无效')
+        c.update(status='failed' if body['error'] else 'done', error=body['error'], error_code=(code or 'BROWSER_EXECUTION_FAILED') if body['error'] else None)
+        if body['error']:
+            self.diagnostic(c['error_code'],body['error'],'command:'+c['action'])
         self.last_error = body['error']
         if not body['error'] and self.latest_capture and not c.get('capture') and not capture_version(self.client_version):
             record = json.loads((self.directory / self.latest_capture).read_text('utf-8'))
@@ -380,9 +431,9 @@ class BridgeTransport:
     def acquire(self):
         with self.state.lock:
             if self.state.workflow_owner or any(c['status'] in ('pending', 'sent') and c['expires'] > time.time() for c in self.state.commands.values()):
-                raise ValueError('已有浏览操作，请等待完成')
+                raise BridgeError('BROWSER_BUSY','已有浏览操作，请等待完成')
             if not self.state.binding or not self.state.last_poll or time.time() - self.state.last_poll > 8:
-                raise ValueError('请先连接当前 Boss 页')
+                raise BridgeError('BROWSER_NOT_CONNECTED','请先连接当前 Boss 页')
             self.owner = secrets.token_hex(16)
             self.state.workflow_owner = self.owner
 
@@ -395,7 +446,7 @@ class BridgeTransport:
     def session(self):
         with self.state.lock:
             if not self.state.binding or not self.state.last_poll or time.time() - self.state.last_poll > 8:
-                raise Cancelled('Boss 接管或心跳已停止')
+                raise Cancelled('Boss 接管或心跳已停止','BROWSER_NOT_CONNECTED')
             return self.state.binding['session']
 
     def command(self, action, args, cancel):
@@ -406,7 +457,7 @@ class BridgeTransport:
                 raise Cancelled('用户停止，本轮未重放操作')
             with self.state.lock:
                 if not self.state.binding or self.state.binding['session'] != command['session']:
-                    raise Cancelled('Boss 已停止或重新绑定')
+                    raise Cancelled('Boss 已停止或重新绑定','BROWSER_SESSION_CHANGED')
                 if command['status'] == 'done':
                     path = command.get('capture')
                     if not path:
@@ -416,8 +467,8 @@ class BridgeTransport:
                     page['_capture'] = path
                     return page
                 if command['status'] in ('failed', 'expired', 'cancelled'):
-                    raise ValueError(command.get('error') or '动作未完成')
-        raise ValueError('浏览动作超时；未重试')
+                    raise BridgeError(command.get('error_code') or 'BROWSER_COMMAND_FAILED',command.get('error') or '动作未完成')
+        raise BridgeError('BROWSER_COMMAND_TIMEOUT','浏览动作超时；未重试')
 
     def stop(self):
         with self.state.lock:
@@ -433,6 +484,19 @@ class Handler(BaseHTTPRequestHandler):
     def guard(self):
         if self.headers.get('Host') != f'127.0.0.1:{self.server.server_port}':
             raise PermissionError('Host 不匹配')
+
+    def read_body(self, required=False):
+        # Drain a bounded framed body before rejecting its credentials. Closing
+        # a Windows socket with unread bytes can reset it before the client gets
+        # our JSON 403. This does not authenticate or execute the request.
+        length = int(self.headers.get('Content-Length', '-1' if required else '0'))
+        if not (1 if required else 0) <= length <= 1000000:
+            raise ValueError('请求大小无效')
+        self.connection.settimeout(5)
+        raw = self.rfile.read(length)
+        if len(raw) != length:
+            raise ValueError('请求正文不完整')
+        return raw
 
     def reply(self, code, value, origin=None):
         data = json.dumps(value, ensure_ascii=False).encode('utf-8')
@@ -463,9 +527,30 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         try:
+            self.read_body()
             self.guard()
             if self.headers.get('Origin') or self.headers.get('Sec-Fetch-Site') == 'cross-site':
                 raise PermissionError('不接受跨站读取')
+            if self.path in ('/workbench', '/workbench/', '/workbench/popup.css', '/workbench/popup.js', '/workbench/web-transport.js'):
+                name = self.path.rsplit('/', 1)[-1]
+                if name in ('workbench', ''):
+                    text = (ROOT / 'extension/popup.html').read_text('utf-8')
+                    text = text.replace('<head>', '<head><base href="/workbench/"><meta name="boss-ui-token" content="' + self.server.state.ui_token + '">')
+                    text = text.replace('<script src="popup.js">', '<script src="web-transport.js"></script><script src="popup.js">')
+                    data, mime = text.encode('utf-8'), 'text/html; charset=utf-8'
+                else:
+                    data = (ROOT / 'extension' / name).read_bytes()
+                    mime = 'text/css; charset=utf-8' if name.endswith('.css') else 'text/javascript; charset=utf-8'
+                self.send_response(200)
+                self.send_header('Content-Type', mime)
+                self.send_header('Content-Length', str(len(data)))
+                self.send_header('Cache-Control', 'no-store')
+                self.send_header('X-Content-Type-Options', 'nosniff')
+                self.send_header('Referrer-Policy', 'no-referrer')
+                self.send_header('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'self' http://127.0.0.1:8930; base-uri 'self'")
+                self.end_headers()
+                self.wfile.write(data)
+                return
             if self.path != '/status':
                 return self.reply(404, {'error': '不存在此入口'})
             with self.server.state.lock:
@@ -474,17 +559,38 @@ class Handler(BaseHTTPRequestHandler):
                 snapshot = json.loads(latest.read_text('utf-8')) if latest.exists() else None
                 self.reply(200, {'paired': bool(s.auth), 'last_seen': s.last_seen,
                                  'snapshot': snapshot, 'binding': s.binding, 'last_poll': s.last_poll,
-                                 'last_error': s.last_error, 'client_version': s.client_version,
+                                 'last_error': s.last_error, 'last_diagnostic': s.last_diagnostic, 'client_version': s.client_version,
                                  'blocker': s.blocker, 'server_id': s.server_id, 'runtime': s.runtime, 'commands': list(s.commands.values())[-10:]})
         except PermissionError as error:
             self.reply(403, {'error': str(error)})
+        except (ValueError, TimeoutError) as error:
+            self.reply(400, {'error': str(error)})
 
     def do_POST(self):
         origin = self.headers.get('Origin', '')
         try:
+            raw = self.read_body(required=True)
             self.guard()
+            if self.path == '/workbench/action':
+                if (origin not in ('', f'http://127.0.0.1:{self.server.server_port}')
+                        or self.headers.get('Sec-Fetch-Site') == 'cross-site'
+                        or not secrets.compare_digest(self.headers.get('X-Boss-UI-Token', ''), self.server.state.ui_token)):
+                    raise PermissionError('本机管理页凭据无效')
+                if self.headers.get('Content-Type') != 'application/json':
+                    raise ValueError('需要 application/json')
+                body = json.loads(raw)
+                if not isinstance(body, dict) or set(body) != {'action', 'args'} or not isinstance(body['action'], str):
+                    raise ValueError('本机管理操作无效')
+                return self.reply(200, workbench.action(self.server, body['action'], body['args'], stop_task_components, stop_components))
+            if self.path == '/workbench/status':
+                if (origin or self.headers.get('Sec-Fetch-Site') == 'cross-site'
+                        or not secrets.compare_digest(self.headers.get('Authorization', ''), 'Bearer ' + self.server.state.control_key)):
+                    raise PermissionError('只接受已授权本机状态请求')
+                if raw != b'{}':
+                    raise ValueError('状态请求不接受参数')
+                return self.reply(200, workbench.status(self.server))
             search_path = self.path.startswith('/search/')
-            assistant_path = self.path.startswith(('/assistant/', '/inquiries/'))
+            assistant_path = self.path.startswith(('/assistant/', '/inquiries/', '/outreach/'))
             controller = self.path == '/control' or (search_path or assistant_path) and not origin
             if controller:
                 if origin or self.headers.get('Sec-Fetch-Site') == 'cross-site' or not secrets.compare_digest(self.headers.get('Authorization', ''), 'Bearer ' + self.server.state.control_key):
@@ -493,25 +599,38 @@ class Handler(BaseHTTPRequestHandler):
                 raise PermissionError('只接受 Chrome 扩展请求')
             if self.headers.get('Content-Type') != 'application/json':
                 raise ValueError('需要 application/json')
-            length = int(self.headers.get('Content-Length', '-1'))
-            if not 0 < length <= 1000000:
-                raise ValueError('请求大小无效')
-            self.connection.settimeout(5)
-            body = json.loads(self.rfile.read(length))
+            body = json.loads(raw)
             if assistant_path:
                 s = self.server.state
                 with s.lock:
                     if not controller:
                         s.authenticate(origin, self.headers.get('Authorization', ''))
                 model, inquiries = self.server.assistant, self.server.inquiries
-                if self.path == '/assistant/state' and body == {}:
-                    result = {'assistant': model.view(), 'inquiries': inquiries.view()}
+                if self.path == '/outreach/state' and body == {}:
+                    result = self.server.outreach.view()
+                elif self.path == '/outreach/start' and isinstance(body, dict) and {'profile'} <= set(body) <= {'profile','question_focus'}:
+                    result = self.server.outreach.start(body['profile'], body.get('question_focus',''))
+                elif self.path == '/outreach/stop' and body == {}:
+                    result = self.server.outreach.stop()
+                elif self.path == '/assistant/state' and body == {}:
+                    with s.lock:
+                        workflow_active = bool(s.workflow_owner) or s.background_active()
+                    result = {'assistant': model.view(), 'inquiries': inquiries.view(), 'workflow_active': workflow_active,
+                              'outreach': self.server.outreach.view()}
                 elif self.path == '/assistant/auth' and body == {}:
                     result = model.model.auth()
+                elif self.path == '/assistant/diagnostics' and body == {}:
+                    with s.lock:
+                        browser={'connected':bool(s.binding),'client_version':s.client_version,'last_poll':s.last_poll,
+                                 'runtime':s.runtime,'last_error':s.last_error,
+                                 'commands':[{k:c.get(k) for k in ('id','action','status','error_code','error')} for c in list(s.commands.values())[-10:]]}
+                    result=diagnostic_report(s.directory,browser,{'search':self.server.search.view,'assistant':model.view,'inquiries':inquiries.view})
                 elif self.path == '/assistant/analyze' and isinstance(body, dict) and {'urls'} <= set(body) <= {'urls', 'profile'}:
                     result = model.start(body['urls'], profile=body.get('profile'))
                 elif self.path == '/assistant/stop' and body == {}:
-                    model.stop(); inquiries.stop(); result = {'stopped': True}
+                    result=stop_components(self.server)
+                elif self.path == '/assistant/stop-task' and body == {}:
+                    result=stop_task_components(self.server)
                 elif self.path == '/inquiries/prepare' and isinstance(body, dict) and {'urls', 'text'} <= set(body) <= {'urls', 'text', 'current', 'profile'}:
                     from job_search import profile_value
                     result = inquiries.prepare(body['urls'], body['text'], body.get('current', False), profile_value(body.get('profile', {})))
@@ -552,8 +671,8 @@ class Handler(BaseHTTPRequestHandler):
                     analyze = raw.pop('analyze', False)
                     if type(analyze) is not bool:
                         raise ValueError('模型阅读选项无效')
-                    manager.on_complete = (lambda run: self.server.assistant.start(list(run['candidates']), profile=run['profile'])) if analyze else None
-                    result = {'run': manager.start(raw), 'filters': s.filter_catalog}
+                    callback = (lambda run: self.server.assistant.start(list(run['candidates']), profile=run['profile'])) if analyze else None
+                    result = {'run': manager.start(raw, on_complete=callback), 'filters': s.filter_catalog}
                 elif self.path == '/search/stop' and body == {}:
                     result = {'run': manager.stop(), 'filters': s.filter_catalog}
                 elif self.path == '/search/export' and isinstance(body, dict) and {'format'} <= set(body) <= {'format','run_id'}:
@@ -572,6 +691,8 @@ class Handler(BaseHTTPRequestHandler):
                     if self.path == '/ping' and body == {}:
                         result = {'message': '本机已收到扩展检查，并已回信；Boss 页面未被操作', 'server_id': s.server_id}
                     elif self.path == '/poll':
+                        if not isinstance(body, dict) or body.get('version') != workbench.version():
+                            raise BridgeError('WORKER_VERSION_MISMATCH', '请更新Boss扩展；旧执行器不能取得新版后台操作，配对仍保留')
                         result = s.poll(body)
                     elif self.path == '/result':
                         result = s.result(body)
@@ -584,8 +705,12 @@ class Handler(BaseHTTPRequestHandler):
                             s.poll({'binding': None, 'busy': True})
                         s.stopped.add(body['session'])
                         result = {'stopped': True}
-                    elif self.path == '/diagnostic' and isinstance(body, dict) and set(body) == {'error'} and isinstance(body['error'], str) and len(body['error']) <= 1000:
+                    elif (self.path == '/diagnostic' and isinstance(body,dict) and {'error'} <= set(body) <= {'error','code','phase'}
+                          and isinstance(body['error'],str) and len(body['error'])<=1000
+                          and isinstance(body.get('code','BROWSER_PAUSED'),str) and re.fullmatch(r'[A-Z][A-Z0-9_]{2,63}',body.get('code','BROWSER_PAUSED'))
+                          and isinstance(body.get('phase','runtime'),str) and len(body.get('phase','runtime'))<=80):
                         s.last_error = body['error']
+                        s.diagnostic(body.get('code','BROWSER_PAUSED'),body['error'],body.get('phase','runtime'))
                         result = {'received': True}
                     elif self.path == '/disconnect' and body == {}:
                         s.poll({'binding': None, 'busy': True})
@@ -635,9 +760,45 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError('未开放此操作')
                 self.reply(200, result, origin)
         except PermissionError as error:
-            self.reply(403, {'error': str(error)}, origin)
+            code=error_code(error,'HTTP_FORBIDDEN');self.server.state.diagnostic(code,str(error),'http:'+self.path)
+            self.reply(403, {'error': str(error),'error_code':code}, origin)
         except (ValueError, TypeError, TimeoutError) as error:
-            self.reply(400, {'error': str(error)}, origin)
+            code=error_code(error,'HTTP_TIMEOUT' if isinstance(error,TimeoutError) else 'INVALID_REQUEST')
+            self.server.state.diagnostic(code,str(error),'http:'+self.path)
+            self.reply(400, {'error': str(error),'error_code':code}, origin)
+        except Exception as error:
+            self.server.state.diagnostic('INTERNAL_ERROR',str(error),'http:'+self.path,traceback.format_exc())
+            self.reply(500,{'error':'本机服务发生内部错误；请导出诊断报告','error_code':'INTERNAL_ERROR'},origin)
+
+
+def stop_task_components(service):
+    errors=[]
+    # Cancel workers before releasing any browser lease. The binding remains
+    # usable, but these commands can never be delivered or acknowledged again.
+    for name, stop in [('outreach',lambda:service.outreach.stop(keep_connection=True)),
+                       ('assistant',service.assistant.stop),
+                       ('inquiries',lambda:service.inquiries.stop(keep_connection=True))]:
+        try:
+            stop()
+        except Exception as error:
+            errors.append({'component':name,'error_code':error_code(error,'STOP_COMPONENT_FAILED'),'message':str(error)[:600]})
+    with service.state.lock:
+        for command in service.state.commands.values():
+            if command['status'] in ('pending','sent'):
+                command.update(status='cancelled',error='用户停止任务',error_code='USER_STOPPED')
+    return {'stopped':not errors,'errors':errors}
+
+
+def stop_components(service):
+    errors=[]
+    for name,component in [('search',service.search),('assistant',service.assistant),('inquiries',service.inquiries)]:
+        try:
+            component.stop()
+        except Exception as error:
+            code=error_code(error,'STOP_COMPONENT_FAILED')
+            errors.append({'component':name,'error_code':code,'message':str(error)[:600]})
+            service.state.diagnostic(code,str(error),'stop:'+name)
+    return {'stopped':not errors,'errors':errors}
 
 
 def make_server(port=8926, directory=None):
@@ -648,6 +809,20 @@ def make_server(port=8926, directory=None):
     server.assistant = AssistantManager(server.state.directory, server.search)
     server.search.decorate = server.assistant.decorate
     server.inquiries = InquiryManager(server.state.directory, server.search, BridgeTransport(server.state), server.assistant)
+    server.outreach = OutreachManager(server.state.directory, server.search, server.assistant, server.inquiries)
+    # Thread liveness has no manager-lock acquisition under the bridge lock.
+    # A model-only phase must remain visible after a browser lease is released.
+    server.state.background_active = lambda: any(
+        getattr(manager, 'thread', None) is not None and manager.thread.is_alive()
+        for manager in (server.search, server.assistant, server.inquiries))
+    def greeting_preflight():
+        from outreach import validate_greeting
+        try:
+            page = json.loads((server.state.directory / 'latest.json').read_text('utf-8'))['page']
+        except (OSError, ValueError, KeyError, TypeError):
+            page = {}
+        validate_greeting(server.state.directory, page.get('account') if server.state.binding else None)
+    server.outreach.preflight = greeting_preflight
     server.state.inquiry_authorize = server.inquiries.authorized_command
     return server
 
@@ -665,8 +840,11 @@ if __name__ == '__main__':
     except KeyboardInterrupt:
         pass
     finally:
-        service.assistant.stop()
-        service.inquiries.stop()
+        stop_components(service)
+        if service.search.thread:
+            service.search.thread.join(3)
         if service.assistant.thread:
             service.assistant.thread.join(3)
+        if service.inquiries.thread:
+            service.inquiries.thread.join(3)
         service.server_close()

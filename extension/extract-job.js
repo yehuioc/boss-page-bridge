@@ -1,10 +1,11 @@
 // Pure extraction from the observed page text and links. No network or browser input.
 function extractBossJob(page) {
   const descriptionAt = page.text.indexOf('职位描述');
-  const detail = /^https:\/\/www\.zhipin\.com\/job_detail\/[^/]+\.html$/.test(page.url);
+  const canonicalUrl=page.url.replace(/^https:\/\/zhipin\.com\//,'https://www.zhipin.com/');
+  const detail = /^https:\/\/www\.zhipin\.com\/job_detail\/[^/]+\.html$/.test(canonicalUrl);
   const more = page.selected_detail || page.links.find(link => link.text === '查看更多信息' && /\/job_detail\//.test(link.url));
   if (descriptionAt < 0 || (!detail && !more)) return null;
-  const jobUrl = detail ? page.url : more.url;
+  const jobUrl = detail ? canonicalUrl : more.url;
   const titleMatch = page.title.match(/^「(.+)招聘」_(.+)招聘-BOSS直聘$/);
   const index = page.links.findIndex(link => link.url === jobUrl && link.text !== '查看更多信息');
   const title = detail ? titleMatch?.[1] : more?.title || page.links[index]?.text;
@@ -19,7 +20,7 @@ function extractBossJob(page) {
   const headingAt = page.text.lastIndexOf(title, descriptionAt);
   if (headingAt < 0) return null;
   const header = page.text.slice(headingAt + title.length, descriptionAt).trim();
-  const salaryRaw = header.match(/[\d\uE000-\uF8FF]+(?:[.,][\d\uE000-\uF8FF]+)?(?:\s*[-~–—至]\s*[\d\uE000-\uF8FF]+(?:[.,][\d\uE000-\uF8FF]+)?)?\s*(?:[kKwW千万]|元)(?:\/[天时月年])?(?:\s*[·•]\s*[\d\uE000-\uF8FF]+薪)?/)?.[0] || null;
+  const salaryRaw = header.match(/[\d\uE000-\uF8FF]+(?:[.,][\d\uE000-\uF8FF]+)?(?:\s*[-~–—至]\s*[\d\uE000-\uF8FF]+(?:[.,][\d\uE000-\uF8FF]+)?)?\s*(?:[kKwW千万]|元)(?:\s*\/\s*(?:小时|天|时|周|月|年))?(?:\s*[·•]\s*[\d\uE000-\uF8FF]+薪)?/)?.[0] || null;
   const privateDigits = !!salaryRaw && /[\uE000-\uF8FF]/.test(salaryRaw);
   const experience = header.match(/(?:\d+\s*[-~至]\s*\d+年|\d+年以上|在校\/应届|应届生|在校生|经验不限|无需经验|\d+年以内)/)?.[0] || null;
   const education = header.match(/博士|硕士|本科|大专|中专\/中技|中专|中技|高中|初中及以下|学历不限/)?.[0] || null;
@@ -33,7 +34,7 @@ function extractBossJob(page) {
   // line and this job's company so a name inside the description is preserved.
   if (company) {
     const companyPattern = company.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    endings.push(new RegExp('\\n[^\\n]{1,20}\\n(?:在线|刚刚活跃|今日活跃|\\d+分钟前活跃)\\n' + companyPattern + '(?:\\s*[·\\n]|$)'));
+    endings.push(new RegExp('\\n[^\\n]{1,20}\\n(?:在线|刚刚活跃|今日活跃|本周活跃|本月活跃|\\d+(?:分钟|小时|天|日|周|月|年)(?:前|内)?活跃)\\n' + companyPattern + '(?:\\s*[·\\n]|$)'));
   }
   const end = Math.min(...endings.map(pattern => {const match = pattern.exec(body); return match ? match.index : body.length;}));
   body = body.slice(0, end).trim();

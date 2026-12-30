@@ -1,5 +1,5 @@
 // A one-shot DOM observation. No page mutations or browser input.
-function readBossPage() {
+function readBossPage(capabilities = {filters: true}) {
   const url = new URL(location.href);
   if (url.protocol !== 'https:' || !['www.zhipin.com', 'zhipin.com'].includes(url.hostname)) {
     throw Error('只读取 https://www.zhipin.com 或 https://zhipin.com 的当前页面');
@@ -12,6 +12,15 @@ function readBossPage() {
   const blocker = /安全验证|访问异常|访问受限|请完成验证|拖动滑块/.test(gateText) ? 'verification_required' :
     /^\/(?:web\/user|user\/login)/.test(url.pathname) ? 'login_required' : null;
   const links = [];
+  // Account-menu destinations are observed DOM links, including the collapsed
+  // menu. Reading their labels never opens settings or changes an account.
+  for(const a of document.querySelectorAll('.user-nav .nav-figure a[href]')) {
+    if(!a.closest?.('.user-nav .nav-figure'))continue;
+    try {const u=new URL(a.href);const label=(a.innerText||a.textContent||'').trim();
+      if(label&&u.protocol==='https:'&&['www.zhipin.com','zhipin.com'].includes(u.hostname)&&!u.username&&!u.password&&!u.port)
+        links.push({text:label.slice(0,200),url:u.origin+u.pathname});
+    }catch(_){}
+  }
   const identityLinks = [];
   const listingLinks = [];
   for (const a of document.querySelectorAll('a[href]')) {
@@ -19,9 +28,9 @@ function readBossPage() {
     if (!label || !r.width || !r.height) continue;
     try {
       const target = new URL(a.href);
-      if (target.origin === 'https://www.zhipin.com' && (/^\/job_detail\//.test(target.pathname) || /^\/gongsi\//.test(target.pathname))) {
-        if (identityLinks.length < 200) identityLinks.push({text: label.slice(0, 200), url: target.origin + target.pathname});
-        if (a.closest?.('.job-card-box') && /^\/job_detail\/[^/]+\.html$/.test(target.pathname) && listingLinks.length<80) listingLinks.push({text:label.slice(0,200),url:target.origin+target.pathname});
+      if (target.protocol==='https:' && ['www.zhipin.com','zhipin.com'].includes(target.hostname) && !target.username && !target.password && !target.port && (/^\/job_detail\//.test(target.pathname) || /^\/gongsi\//.test(target.pathname))) {
+        if (identityLinks.length < 200) identityLinks.push({text: label.slice(0, 200), url: 'https://www.zhipin.com' + target.pathname});
+        if (a.closest?.('.job-card-box') && /^\/job_detail\/[^/]+\.html$/.test(target.pathname) && listingLinks.length<80) listingLinks.push({text:label.slice(0,200),url:'https://www.zhipin.com'+target.pathname});
       }
     } catch (_) { /* Invalid identity links are ignored. */ }
   }
@@ -87,7 +96,8 @@ function readBossPage() {
       document_id: globalThis.__bossDocumentId ||= (typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : new Date().toISOString())},
     salary_regions: salaryRegions,
     selected_detail: selectedDetail,
-    browser: typeof observeBossControls === 'function' ? observeBossControls() : null,
+    browser: typeof observeBossControls === 'function' ? observeBossControls(!!capabilities.filters) : null,
+    ...(typeof readBossAccount === 'function' ? {account:readBossAccount()} : {}),
     jobs: [...new Map((url.pathname === '/web/geek/jobs' ? listingLinks : identityLinks).filter(link => /^https:\/\/www\.zhipin\.com\/job_detail\/[^/]+\.html$/.test(link.url) && link.text !== '查看更多信息').map(link => [link.url, link])).values()].slice(0, 80),
     navigation_url: typeof bossBrowseUrl === 'function' ? bossBrowseUrl(location.href) : url.origin + url.pathname,
     blocker,

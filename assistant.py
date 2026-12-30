@@ -12,6 +12,8 @@ import threading
 import time
 from pathlib import Path
 from job_search import DEFAULT_PROFILE, profile_value
+from errors import BridgeError, error_code
+from storage import write_json
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_TEMPLATE = '您好，想进一步了解这个岗位的日常工作内容、工作安排和招聘要求，方便介绍一下吗？'
@@ -20,13 +22,6 @@ DECISIONS = {'keep': '值得继续了解', 'ask_hr': '信息不足，建议问�
 
 def digest(value):
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
-
-
-def write_json(path, value):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_suffix('.tmp')
-    temp.write_text(json.dumps(value, ensure_ascii=False, indent=2), 'utf-8')
-    temp.replace(path)
 
 
 def material(candidate, replies=None):
@@ -99,6 +94,21 @@ class SubscriptionModel:
         self.timeout = timeout
 
     @staticmethod
+    def check_rate_limit(path):
+        # CLI may stay alive after its HTTP error. Only inspect structured
+        # error events, never JD text or an unfinished JSON line.
+        for line in path.read_text('utf-8', errors='replace').splitlines():
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(event, dict) or event.get('type') not in ('error', 'turn.failed'):
+                continue
+            detail = json.dumps(event, ensure_ascii=False)
+            if re.search(r'(?:status(?:\s+code)?|HTTP)[^\d]{0,12}429\b|rate_limit_exceeded|too many requests', detail, re.I):
+                raise BridgeError('MODEL_RATE_LIMITED', '模型服务返回429限流，本轮已暂停，已发结果保留')
+
+    @staticmethod
     def environment():
         env = dict(os.environ, PYTHONUTF8='1')
         for key in ('OPENAI_API_KEY', 'CODEX_API_KEY', 'CODEX_ACCESS_TOKEN', 'OPENAI_BASE_URL',
@@ -119,8 +129,12 @@ class SubscriptionModel:
             return {'ready': False, 'message': '无法检查 Codex 订阅登录'}
 
     def analyze(self, sources, cancel):
+        if cancel.is_set():
+            raise BridgeError('USER_STOPPED','模型分析已停止；未发起新调用')
         if not self.auth()['ready']:
-            raise ValueError('模型服务没有可用的 ChatGPT 订阅登录；未退回关键词筛选')
+            raise BridgeError('MODEL_UNAVAILABLE','模型服务没有可用的 ChatGPT 订阅登录；未退回关键词筛选')
+        if cancel.is_set():
+            raise BridgeError('USER_STOPPED','登录检查期间已停止；未发起模型调用')
         folder = self.directory / secrets.token_hex(12)
         folder.mkdir(parents=True)
         write_json(folder / 'schema.json', SCHEMA)
@@ -130,7 +144,11 @@ class SubscriptionModel:
                   '有远程但实为直播/销售/拉新/账号出租等，要解释真实职责和与运营的差别，不仅看标题。'
                   '学历不证明已毕业，不编造用户经历/身份。HR后续明确回复可补足或推翻JD，但保留矛盾和来源。'
                   'summary用中文解释实际做什么，reason说明判断，evidence引用对应原文的连续原句，不能改写引用；'
-                  'unknowns列未知项，questions生成简短初步问询建议。不得建议发简历/交换联系方式，不生成后续谈判。'
+                  'unknowns列未知项。questions必须是可以直接发给HR的完整问题，合计不超过300字，不写建议、不写分析、不写防守性话语。'
+                  '针对每份JD，一次问清缺失的远程兼职安排、无经验能否做、具体任务和每天时间、账号素材由谁提供、报酬计算与结算。'
+                  '原文已明确的事实不要重复问，只追问没有说清的部分；每个非conflict岗位至少有一个具体问题。inquiry_focus是用户额外要求问清楚的事项。'
+                  '出现销售、引流、MCN、个人账号、拍摄等实际工作时，直接问清具体任务或合作要求。'
+                  '不得建议发简历/交换联系方式，不生成后续谈判。'
                   '薪资特殊字符不可猜测。返回schema JSON，url必须与输入一一对应。\n材料：\n' + json.dumps(sources, ensure_ascii=False))
         args = [shutil.which('codex'), 'exec', '--ignore-user-config', '--ephemeral', '--json', '--sandbox', 'read-only']
         configs = ['forced_login_method="chatgpt"', 'model_provider="openai_http"',
@@ -148,6 +166,8 @@ class SubscriptionModel:
         deadline = time.monotonic() + self.timeout
         # Files avoid pipe deadlocks; private logs never appear in the UI.
         with (folder / 'events.jsonl').open('wb') as out, (folder / 'stderr.log').open('wb') as err:
+            if cancel.is_set():
+                raise BridgeError('USER_STOPPED','模型分析已停止；未发起新调用')
             proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=out, stderr=err, env=self.environment(),
                                     creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
             try:
@@ -155,17 +175,22 @@ class SubscriptionModel:
                 while proc.poll() is None:
                     if cancel.wait(.2):
                         raise ValueError('模型分析已停止；迟到结果不会保存')
+                    self.check_rate_limit(folder / 'events.jsonl')
                     if time.monotonic() >= deadline:
-                        raise ValueError('模型分析超时；未自动重试或退回规则')
+                        raise BridgeError('MODEL_TIMEOUT','模型分析超时；未自动重试或退回规则')
             finally:
                 if proc.poll() is None:
                     proc.kill(); proc.wait(timeout=10)
         if cancel.is_set():
             raise ValueError('模型分析已停止；迟到结果不会保存')
+        self.check_rate_limit(folder / 'events.jsonl')
         events = [json.loads(line) for line in (folder / 'events.jsonl').read_text('utf-8').splitlines() if line.strip()]
         if proc.returncode or any(e.get('type') in ('error', 'turn.failed') for e in events) or not any(e.get('type') == 'turn.completed' for e in events):
-            raise ValueError('模型调用失败；请检查本机订阅登录和网络，未使用规则冒充模型')
-        return validate_result(json.loads((folder / 'result.json').read_text('utf-8')), sources)
+            raise BridgeError('MODEL_FAILED','模型调用失败；请检查本机订阅登录和网络，未使用规则冒充模型')
+        try:
+            return validate_result(json.loads((folder / 'result.json').read_text('utf-8')), sources)
+        except (ValueError,TypeError,KeyError) as error:
+            raise BridgeError('MODEL_INVALID_RESULT',str(error)) from error
 
 
 class AssistantManager:
@@ -178,11 +203,12 @@ class AssistantManager:
         self.thread = None
         self.path = self.directory / 'state.json'
         self.data = json.loads(self.path.read_text('utf-8')) if self.path.exists() else {'results': {}, 'status': 'idle', 'message': '选择岗位后可用模型阅读 JD'}
-        if self.data['status'] == 'running':
+        if self.data['status'] in ('running','stopping'):
             self.data.update(status='paused', message='服务曾中断，未自动重新调用模型')
             self._save()
 
     def _save(self):
+        self.data.pop('persistence_error',None)
         self.data['updated_at'] = time.time()
         write_json(self.path, self.data)
 
@@ -215,7 +241,7 @@ class AssistantManager:
             if self.thread and self.thread.is_alive():
                 raise ValueError('模型正在分析，请等待或停止')
             self.cancel.clear()
-            self.data.update(status='running', message='正在理解所选岗位的实际工作与未知条件', selected=[s['url'] for s in sources], completed=0)
+            self.data.update(status='running', message='正在理解所选岗位的实际工作与未知条件', error_code=None, selected=[s['url'] for s in sources], completed=0)
             self._save()
             self.thread = threading.Thread(target=self._run, args=(sources,), daemon=True)
             self.thread.start()
@@ -241,10 +267,13 @@ class AssistantManager:
                 self.data.update(status='done', message='模型判断已保存；信息不足的岗位保留，可加入初步问询')
         except Exception as error:
             with self.lock:
-                self.data.update(status='paused' if self.cancel.is_set() else 'failed', message=str(error)[:500])
+                self.data.update(status='paused' if self.cancel.is_set() else 'failed', message=str(error)[:500], error_code=error_code(error,'USER_STOPPED' if self.cancel.is_set() else 'MODEL_FAILED'))
         finally:
             with self.lock:
-                self._save()
+                try:
+                    self._save()
+                except BridgeError as error:
+                    self.data.update(status='failed',error_code=error.code,persistence_error=error.code,message=str(error))
 
     def stop(self):
         self.cancel.set()

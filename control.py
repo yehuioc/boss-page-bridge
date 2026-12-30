@@ -5,6 +5,9 @@ import time
 from pathlib import Path
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError
+from diagnostics import report as diagnostic_report
+from storage import write_json
+from errors import BridgeError, error_code
 
 BASE = 'http://127.0.0.1:8926'
 ROOT = Path(__file__).resolve().parent
@@ -20,12 +23,13 @@ def call(path, body=None):
         with urlopen(request, timeout=5) as response:
             return json.load(response)
     except HTTPError as error:
-        raise RuntimeError(json.load(error).get('error', str(error))) from error
+        value=json.load(error)
+        raise BridgeError(value.get('error_code','BRIDGE_REJECTED'),value.get('error',str(error))) from error
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('action', choices=['status', 'read', 'focus', 'scroll', 'open_job', 'navigate', 'back', 'reload', 'input', 'click', 'hover', 'stop', 'search-start', 'search-state', 'search-library', 'search-stop', 'search-export'])
+    parser.add_argument('action', choices=['diagnose','status', 'read', 'focus', 'scroll', 'open_job', 'navigate', 'back', 'reload', 'input', 'click', 'hover', 'stop', 'search-start', 'search-state', 'search-library', 'search-stop', 'search-export'])
     parser.add_argument('--y', type=int, default=0)
     parser.add_argument('--url')
     parser.add_argument('--key')
@@ -36,6 +40,14 @@ def main():
     parser.add_argument('--format', choices=['md','csv','json'], default='md')
     parser.add_argument('--run-id')
     args = parser.parse_args()
+    if args.action=='diagnose':
+        try:
+            report=call('/assistant/diagnostics',{})
+        except (OSError,RuntimeError,BridgeError):
+            report=diagnostic_report(ROOT/'private')
+        destination=ROOT/'private/diagnostic-report.json';write_json(destination,report)
+        print(destination)
+        return
     if args.action.startswith('search-'):
         action=args.action.split('-',1)[1]
         body=json.loads(args.profile.read_text('utf-8')) if action=='start' and args.profile else {'format':args.format} if action=='export' else {}
@@ -83,5 +95,5 @@ def main():
 if __name__ == '__main__':
     try:
         main()
-    except RuntimeError as error:
-        raise SystemExit(str(error)) from None
+    except (RuntimeError,BridgeError,OSError) as error:
+        raise SystemExit('['+error_code(error,'BRIDGE_UNREACHABLE' if isinstance(error,OSError) else 'BRIDGE_REJECTED')+'] '+str(error)) from None
